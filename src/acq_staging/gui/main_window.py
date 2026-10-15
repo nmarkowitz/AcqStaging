@@ -51,7 +51,11 @@ from acq_staging.models import (
     StagePreset,
 )
 from acq_staging.mosaic_logging import MosaicAuditLogger
-from acq_staging.services import DigitalIOService, MotionService
+from acq_staging.services import (
+    SLICING_LOCKOUT_MESSAGE,
+    DigitalIOService,
+    MotionService,
+)
 
 
 class MainWindow(QMainWindow):
@@ -103,6 +107,7 @@ class MainWindow(QMainWindow):
         home_all = QPushButton("Home All: X → Y → Z → Rotation")
         start_mosaic = QPushButton("Start Mosaic")
         start_mosaic.setObjectName("start_mosaic")
+        self.start_mosaic_button = start_mosaic
         prepare_imaging = QPushButton("Prepare for Imaging")
         prepare_imaging.setObjectName("prepare_imaging")
         prepare_slicing = QPushButton("Prepare for Slicing")
@@ -330,7 +335,9 @@ class MainWindow(QMainWindow):
         worker: FunctionWorker
 
         def execute() -> list[AxisName]:
-            return self.service.move_to_preset(moves, worker.signals.progress.emit)
+            return self.service.move_to_preset(
+                moves, worker.signals.progress.emit, preset
+            )
 
         # One worker preserves strict move order while progress updates remain responsive.
         worker = FunctionWorker(execute)
@@ -383,6 +390,10 @@ class MainWindow(QMainWindow):
             self._run(f"Motion test {axis.value}", lambda: self.service.motion_test(axis))
 
     def request_mosaic(self) -> None:
+        # The service enforces this too; checking here avoids opening setup needlessly.
+        if self.service.mosaic_locked_for_slicing:
+            self._show_error(SLICING_LOCKOUT_MESSAGE)
+            return
         # Read every required axis status in a worker before opening run setup.
         self._run(
             "Check mosaic readiness",
@@ -598,7 +609,10 @@ class MainWindow(QMainWindow):
             config.acquisition_handshake,
             self.digital_service,
         )
+        slicing_lockout = self.service.mosaic_locked_for_slicing
         self.service = MotionService(config, axes, self.acquisition_handshake)
+        # The stages stay physically prepared for slicing across a profile change.
+        self.service.restore_slicing_lockout(slicing_lockout)
         self.connection_manager = manager
         for axis, panel in self.panels.items():
             panel.apply_config(config.components[axis])
@@ -675,6 +689,9 @@ class MainWindow(QMainWindow):
             digital_panel.update_status(self.digital_service.status(direction))
         self._show_pose(self.service.pose)
         self.axis_mosaic_view.update_pose(self.service.pose)
+        locked = self.service.mosaic_locked_for_slicing
+        self.start_mosaic_button.setEnabled(not locked)
+        self.start_mosaic_button.setToolTip(SLICING_LOCKOUT_MESSAGE if locked else "")
 
     def _show_pose(self, pose: Pose) -> None:
         values = ["—" if value is None else f"{value:.4f}" for value in pose.as_vector()]

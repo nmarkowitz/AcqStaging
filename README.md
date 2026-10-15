@@ -181,6 +181,12 @@ X -> Y -> Z -> Rotation
   before the first move. A failed, stopped, or short move ends the sequence,
   requests a stop from every listed axis, and shows an error. Nothing is retried.
   See [Stage preset file](#stage-preset-file).
+- Once **Prepare for Slicing** starts moving, **Start Mosaic** is disabled
+  (and the service refuses any mosaic run) until **Prepare for Imaging**
+  completes successfully. A slicing sequence that fails partway still blocks
+  mosaics; one that fails its preflight checks before moving does not. Prepare
+  for Imaging never blocks Prepare for Slicing. The lockout carries across
+  profile changes but resets when the application restarts.
 - **Start Mosaic** opens one setup window with a required Tiling 1 and an
   optional Tiling 2. Each tiling has independent X/Y beginning and end
   positions, X/Y step sizes, and a fixed Z position. Tiling 1 is fixed at

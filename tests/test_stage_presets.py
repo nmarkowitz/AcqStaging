@@ -196,6 +196,96 @@ def test_preset_rejects_concurrent_sequence() -> None:
     assert service.commanded == []
 
 
+def test_slicing_blocks_mosaic_until_imaging_completes() -> None:
+    service = ready_service()
+    presets = stage_presets_from_dict(preset_data())
+    assert not service.mosaic_locked_for_slicing
+
+    service.move_to_preset(
+        presets.moves(StagePreset.SLICING), preset=StagePreset.SLICING
+    )
+
+    assert service.mosaic_locked_for_slicing
+    spec = service.default_mosaic_sequence_spec()
+    service.commanded.clear()
+    with pytest.raises(MotionSafetyError, match="Prepare for Imaging"):
+        service.run_mosaic_sequence(spec)
+    assert service.commanded == []
+
+    service.move_to_preset(
+        presets.moves(StagePreset.IMAGING), preset=StagePreset.IMAGING
+    )
+    assert not service.mosaic_locked_for_slicing
+
+
+def test_imaging_does_not_block_mosaic() -> None:
+    service = ready_service()
+    moves = stage_presets_from_dict(preset_data()).moves(StagePreset.IMAGING)
+
+    service.move_to_preset(moves, preset=StagePreset.IMAGING)
+
+    assert not service.mosaic_locked_for_slicing
+
+
+def test_slicing_preflight_failure_does_not_lock_mosaic() -> None:
+    service = RecordingService()
+
+    with pytest.raises(MotionSafetyError, match="not connected"):
+        service.move_to_preset(((AxisName.X, 5.0),), preset=StagePreset.SLICING)
+    assert not service.mosaic_locked_for_slicing
+
+
+def test_partial_slicing_or_failed_imaging_keeps_mosaic_locked() -> None:
+    service = ready_service()
+    x_axis = service.axes[AxisName.X]
+    assert isinstance(x_axis, SimulatedMotionAxis)
+    x_axis.inject_failure("injected")
+
+    with pytest.raises(AdapterError, match="injected"):
+        service.move_to_preset(
+            ((AxisName.Z, 5.0), (AxisName.X, 5.0)), preset=StagePreset.SLICING
+        )
+    assert service.mosaic_locked_for_slicing
+
+    x_axis.inject_failure("injected again")
+    with pytest.raises(AdapterError, match="injected again"):
+        service.move_to_preset(((AxisName.X, 6.0),), preset=StagePreset.IMAGING)
+    assert service.mosaic_locked_for_slicing
+
+
+def test_start_mosaic_button_follows_slicing_lockout(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "presets.json"
+    path.write_text(json.dumps(preset_data()), encoding="utf-8")
+    window = MainWindow(stage_presets_path=path)
+    qtbot.addWidget(window)
+    window.poll_timer.stop()
+    window.service.connect_all()
+    window.service.home_all()
+    monkeypatch.setattr(window, "_confirm", lambda _title, _text: True)
+    errors: list[str] = []
+    monkeypatch.setattr(window, "_show_error", errors.append)
+    start_mosaic = window.findChild(QPushButton, "start_mosaic")
+    assert start_mosaic is not None and start_mosaic.isEnabled()
+
+    window.request_stage_preset(StagePreset.SLICING)
+    qtbot.waitUntil(lambda: not window._workers, timeout=5000)
+    assert not start_mosaic.isEnabled()
+    assert "Prepare for Imaging" in start_mosaic.toolTip()
+
+    # A programmatic request is refused before the setup dialog opens.
+    window.request_mosaic()
+    assert "Prepare for Imaging" in errors[-1]
+    assert not window._workers
+
+    window.request_stage_preset(StagePreset.IMAGING)
+    qtbot.waitUntil(lambda: not window._workers, timeout=5000)
+    assert start_mosaic.isEnabled()
+    assert errors == ["Prepare for Slicing was run; press Prepare for Imaging "
+                      "before starting a mosaic"]
+
+
 def test_window_exposes_prepare_buttons(qtbot: QtBot) -> None:
     window = MainWindow()
     qtbot.addWidget(window)

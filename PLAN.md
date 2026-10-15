@@ -272,6 +272,9 @@ Hardware-marked tests are never run without an explicit user request.
 - [x] Add confirmed Prepare for Imaging and Prepare for Slicing toolbar buttons that
   run sequential single-axis moves in a worker after connection/homing/limit
   preflight. Stop every listed axis on the first failure, with no retry.
+- [x] Block mosaics after Prepare for Slicing begins moving until Prepare for
+  Imaging completes; enforced in `MotionService` and mirrored by disabling Start
+  Mosaic. The reverse direction is unrestricted.
 - [ ] Run the complete simulated suite, Ruff, and mypy (blocked by the same
   pre-existing failures noted below).
 

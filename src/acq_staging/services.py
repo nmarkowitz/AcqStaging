@@ -28,6 +28,7 @@ from acq_staging.models import (
     MosaicTilePhase,
     MosaicTilingSpec,
     Pose,
+    StagePreset,
 )
 
 
@@ -52,6 +53,11 @@ class TileAcquisitionHandshake(Protocol):
     def finish(self) -> None: ...
 
 
+SLICING_LOCKOUT_MESSAGE = (
+    "Prepare for Slicing was run; press Prepare for Imaging before starting a mosaic"
+)
+
+
 class MotionService:
     """Coordinate controller-home motion and preflighted mosaic sequences."""
 
@@ -69,6 +75,17 @@ class MotionService:
         self._mosaic_pause = threading.Event()
         self._mosaic_lock = threading.Lock()
         self._mosaic_deadline: float | None = None
+        # Set when Prepare for Slicing begins moving; only a completed imaging preset clears it.
+        self._slicing_lockout = False
+
+    @property
+    def mosaic_locked_for_slicing(self) -> bool:
+        """Return whether a slicing preset blocks mosaics until imaging is prepared."""
+        return self._slicing_lockout
+
+    def restore_slicing_lockout(self, locked: bool) -> None:
+        """Carry the physical slicing state into a service built for a new profile."""
+        self._slicing_lockout = locked
 
     @property
     def pose(self) -> Pose:
@@ -213,6 +230,7 @@ class MotionService:
         self,
         moves: Sequence[tuple[AxisName, float]],
         on_progress: Callable[[AxisName], None] | None = None,
+        preset: StagePreset | None = None,
     ) -> list[AxisName]:
         """Move axes one at a time, in the given order, to preset destinations."""
         # Presets and mosaics share one run lock so two sequences never interleave.
@@ -234,6 +252,9 @@ class MotionService:
                         f"{axis.value}: preset destination {destination} is outside "
                         "simulation limits"
                     )
+            if preset is StagePreset.SLICING:
+                # Any slicing motion, even a partial one, invalidates the imaging layout.
+                self._slicing_lockout = True
             completed: list[AxisName] = []
             try:
                 for axis, destination in moves:
@@ -250,6 +271,8 @@ class MotionService:
                     with suppress(Exception):
                         self.stop(axis)
                 raise
+            if preset is StagePreset.IMAGING:
+                self._slicing_lockout = False
             return completed
         finally:
             self._mosaic_lock.release()
@@ -382,6 +405,8 @@ class MotionService:
         on_event: Callable[[str, dict[str, object]], None] | None = None,
     ) -> tuple[list[MosaicTile], ...]:
         """Run enabled preflighted tilings sequentially under one timeout and handshake."""
+        if self._slicing_lockout:
+            raise MotionSafetyError(SLICING_LOCKOUT_MESSAGE)
         if not self._mosaic_lock.acquire(blocking=False):
             raise MotionSafetyError("a mosaic sequence is already running")
         self._mosaic_stop.clear()

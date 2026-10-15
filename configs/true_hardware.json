@@ -59,7 +59,7 @@
       "adapter": "zaber_ascii",
       "limits": {"minimum": 0.0, "maximum": 100.0},
       "motion": {
-        "velocity": 10.0,
+        "velocity": 5.0,
         "acceleration": 1.0,
         "jog_increment": 1.0,
         "test_distance": 1.0,
