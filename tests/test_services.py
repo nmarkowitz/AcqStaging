@@ -2,9 +2,15 @@ from dataclasses import replace
 from threading import Event, Thread
 
 import pytest
+from zone_helpers import DEFAULT_ZONES_DICT, permissive_zones
 
 from acq_staging.adapters.simulated import SimulatedMotionAxis
-from acq_staging.configuration import AppConfig, MosaicConfig, default_simulation_config
+from acq_staging.configuration import (
+    AppConfig,
+    MosaicConfig,
+    default_simulation_config,
+    safety_zones_from_dict,
+)
 from acq_staging.errors import MotionSafetyError
 from acq_staging.factory import build_simulation_axes
 from acq_staging.models import (
@@ -22,7 +28,7 @@ from acq_staging.services import MotionService
 
 def make_service() -> MotionService:
     config = default_simulation_config()
-    return MotionService(config, build_simulation_axes(config))
+    return MotionService(config, build_simulation_axes(config), safety_zones=permissive_zones())
 
 
 def make_sequence(
@@ -51,7 +57,7 @@ def make_sequence(
 
 def ready_service(config: AppConfig | None = None) -> MotionService:
     actual = config if config is not None else default_simulation_config()
-    service = MotionService(actual, build_simulation_axes(actual))
+    service = MotionService(actual, build_simulation_axes(actual), safety_zones=permissive_zones())
     service.connect_all()
     service.home_all()
     return service
@@ -81,8 +87,10 @@ def test_service_delegates_unbounded_physical_move_to_adapter() -> None:
             return None
 
     axis = VendorLimitedFakeAxis(AxisName.X, component)
-    service = MotionService(config, {AxisName.X: axis})
-    service.connect(AxisName.X)
+    axes = {**build_simulation_axes(config), AxisName.X: axis}
+    # The safety-zone check needs every axis position, so all four are connected.
+    service = MotionService(config, axes, safety_zones=permissive_zones())
+    service.connect_all()
     service.home(AxisName.X)
 
     service.move_relative(AxisName.X, 1_400.0)
@@ -104,7 +112,7 @@ def test_home_all_stops_on_failure() -> None:
 
 def test_motion_test_returns_to_controller_home_position() -> None:
     service = make_service()
-    service.connect(AxisName.X)
+    service.connect_all()
     service.home(AxisName.X)
     start, target = service.motion_test(AxisName.X)
     assert target != start
@@ -210,6 +218,48 @@ def test_sequence_runs_first_then_safe_rotation_transition_then_second() -> None
     assert service.pose.as_vector() == (10.0, 11.0, 6.0, 45.0)
     assert progress[-1].tiling_number == 2
     assert progress[-1].phase is MosaicTilePhase.COMPLETE
+
+
+READY_MOVES = (
+    (AxisName.Z, 3.0), (AxisName.ROTATION, 0.0), (AxisName.Y, 8.0), (AxisName.X, 7.0),
+)
+
+
+def test_each_tiling_starts_from_the_ready_for_imaging_pose() -> None:
+    config = replace(
+        default_simulation_config(),
+        mosaic=MosaicConfig(1.0, 1.0, 0.0, 0.0, 30.0),
+    )
+    service = ready_service(config)
+    events: list[tuple[str, dict[str, object]]] = []
+    service.run_mosaic_sequence(
+        make_sequence(), None, lambda event, data: events.append((event, data)), READY_MOVES
+    )
+    for tiling in (1, 2):
+        start = events.index(("READY_POSITION_START", {"tiling": tiling}))
+        end = events.index(("READY_POSITION_COMPLETE", {"tiling": tiling}))
+        # Every ready move is audited (moved or reused) in Z, rotation, Y, X order before
+        # the tiling's own transition begins.
+        visited = [
+            (details["axis"], details.get("absolute_destination", details.get("absolute_position")))
+            for event, details in events[start:end]
+            if event in ("MOVEMENT_START", "POSITION_REUSED")
+        ]
+        assert visited == [(axis.value, value) for axis, value in READY_MOVES]
+        assert events[end + 1] == ("TRANSITION_START", {"tiling": tiling})
+
+
+def test_mosaic_plan_includes_ready_moves_in_the_safety_check() -> None:
+    service = ready_service()
+    service.safety_zones = safety_zones_from_dict(DEFAULT_ZONES_DICT)
+    spec = make_sequence(run_tiling_two=False)
+    # Z=30 while Y is still 0 lies in the low-Y arm (Z must stay below 20), so planning
+    # refuses before any motion.
+    unsafe = ((AxisName.Z, 30.0), (AxisName.ROTATION, 0.0), (AxisName.Y, 8.0), (AxisName.X, 7.0))
+    before = service.pose.as_vector()
+    with pytest.raises(MotionSafetyError, match="mosaic step"):
+        service.run_mosaic_sequence(spec, ready_moves=unsafe)
+    assert service.pose.as_vector() == before
 
 
 @pytest.mark.parametrize("resume_tiling", [1, 2])
@@ -374,8 +424,10 @@ def test_first_tiling_failure_prevents_second_tiling() -> None:
 
 def test_sequence_requires_all_four_axes_connected_and_homed() -> None:
     service = make_service()
+    # Homing needs every position for the safety-zone check, so rotation is connected but
+    # left unhomed.
+    service.connect_all()
     for axis in (AxisName.X, AxisName.Y, AxisName.Z):
-        service.connect(axis)
         service.home(axis)
 
     with pytest.raises(MotionSafetyError, match="rotation"):

@@ -6,9 +6,16 @@ import argparse
 import json
 from collections.abc import Sequence
 
-from acq_staging.configuration import default_simulation_config, load_config
+from acq_staging.configuration import (
+    DEFAULT_SAFETY_ZONES_PATH,
+    default_simulation_config,
+    load_config,
+    load_safety_zones,
+)
+from acq_staging.errors import ConfigurationError
 from acq_staging.factory import build_axes
 from acq_staging.models import AxisName
+from acq_staging.safety_zones import SafetyZoneConfig
 from acq_staging.services import MotionService
 
 ACKNOWLEDGEMENT = "I-UNDERSTAND-HARDWARE-WILL-MOVE"
@@ -35,6 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the configured small move and return to the starting position",
     )
     parser.add_argument(
+        "--safety-zones",
+        default=str(DEFAULT_SAFETY_ZONES_PATH),
+        help="Safe-motion envelope JSON; homing and motion tests are refused if it fails to load",
+    )
+    parser.add_argument(
         "--acknowledge",
         help=f"Required for motion; must equal {ACKNOWLEDGEMENT}",
     )
@@ -52,7 +64,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = load_config(args.config) if args.config else default_simulation_config()
     axes, manager = build_axes(config, allow_hardware=args.hardware)
     axis = AxisName(args.component)
-    service = MotionService(config, axes)
+    # A missing or invalid envelope leaves read-only diagnostics working but makes the
+    # service refuse homing and motion tests.
+    try:
+        safety_zones: SafetyZoneConfig | None = load_safety_zones(args.safety_zones)
+    except ConfigurationError as exc:
+        print(f"safety zones not loaded; homing and motion are refused: {exc}")
+        safety_zones = None
+    service = MotionService(config, axes, safety_zones=safety_zones)
     # Cleanup runs for successful diagnostics and all failures after construction.
     try:
         service.connect(axis)

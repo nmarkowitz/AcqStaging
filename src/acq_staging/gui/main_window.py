@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -26,11 +26,14 @@ from PyQt6.QtWidgets import (
 from acq_staging.acquisition import DaqTileHandshake
 from acq_staging.adapters.zaber import ZaberConnectionManager
 from acq_staging.configuration import (
+    DEFAULT_SAFETY_ZONES_PATH,
     DEFAULT_STAGE_PRESETS_PATH,
     AppConfig,
     default_simulation_config,
+    load_safety_zones,
     load_stage_presets,
 )
+from acq_staging.errors import ConfigurationError
 from acq_staging.factory import build_axes, build_digital_devices, build_simulation_axes
 from acq_staging.gui.axis_panel import AxisPanel
 from acq_staging.gui.configuration_dialog import ConfigurationDialog
@@ -51,6 +54,12 @@ from acq_staging.models import (
     StagePreset,
 )
 from acq_staging.mosaic_logging import MosaicAuditLogger
+from acq_staging.mosaic_settings import (
+    DEFAULT_MOSAIC_SETTINGS_PATH,
+    load_mosaic_settings,
+    save_mosaic_settings,
+)
+from acq_staging.safety_zones import SafetyZoneConfig
 from acq_staging.services import (
     SLICING_LOCKOUT_MESSAGE,
     DigitalIOService,
@@ -65,12 +74,22 @@ class MainWindow(QMainWindow):
         self,
         config: AppConfig | None = None,
         stage_presets_path: str | Path = DEFAULT_STAGE_PRESETS_PATH,
+        safety_zones_path: str | Path = DEFAULT_SAFETY_ZONES_PATH,
+        mosaic_settings_path: str | Path | None = None,
     ) -> None:
         super().__init__()
         # Startup accepts simulation profiles only and performs no automatic connection.
         self.config = config or default_simulation_config()
         self.stage_presets_path = Path(stage_presets_path)
-        self._cached_mosaic_spec: MosaicSequenceSpec | None = None
+        self.safety_zones_path = Path(safety_zones_path)
+        safety_zones, safety_message = self._load_safety_zones()
+        # Resolved at call time so tests can redirect the module default.
+        self.mosaic_settings_path = Path(
+            mosaic_settings_path
+            if mosaic_settings_path is not None
+            else DEFAULT_MOSAIC_SETTINGS_PATH
+        )
+        self._cached_mosaic_spec, mosaic_message = self._load_mosaic_settings()
         self.digital_service = DigitalIOService(
             self.config,
             build_digital_devices(self.config),
@@ -83,6 +102,7 @@ class MainWindow(QMainWindow):
             self.config,
             build_simulation_axes(self.config),
             self.acquisition_handshake,
+            safety_zones=safety_zones,
         )
         self.connection_manager: ZaberConnectionManager | None = None
         thread_pool = QThreadPool.globalInstance()
@@ -152,6 +172,9 @@ class MainWindow(QMainWindow):
         self.log.setMaximumHeight(150)
         root_layout.addWidget(self.log)
         self.setCentralWidget(root)
+        self._append_log(safety_message)
+        if mosaic_message:
+            self._append_log(mosaic_message)
 
         # A fixed dock keeps the only mosaic-progress view attached to the main GUI.
         self.axis_mosaic_view = AxisMosaicView(parent=self)
@@ -423,6 +446,15 @@ class MainWindow(QMainWindow):
         run_spec = self._get_mosaic_run_spec()
         if run_spec is None:
             return
+        # Each tiling starts from the ready-for-imaging pose, visited in reversed order.
+        try:
+            ready_moves = load_stage_presets(self.stage_presets_path).mosaic_ready_moves()
+        except Exception as exc:
+            self._show_error(f"Unable to load stage presets for the mosaic: {exc}")
+            return
+        ready_text = ", ".join(
+            f"{axis.value.upper()}={destination:g}" for axis, destination in ready_moves
+        )
 
         handshake_text = (
             " Acquisition DAQ acknowledgement is required for every tile."
@@ -446,10 +478,11 @@ class MainWindow(QMainWindow):
             f"Confirm {run_kind} motion",
             f"Run {run_spec.total_tiles} total tiles starting at Tiling "
             f"{run_spec.resume_tiling}, tile {run_spec.resume_tile}? "
-            f"{tiling_text} Any required rotation change uses safe "
+            f"{tiling_text} Before each tiling the head moves to the ready-for-imaging "
+            f"position in this order: {ready_text}. Any required rotation change uses safe "
             f"Z={run_spec.safe_transition_z_mm} mm.{handshake_text}",
         ):
-            self._run_mosaic(run_spec)
+            self._run_mosaic(run_spec, ready_moves)
 
     def _get_mosaic_run_spec(self) -> MosaicSequenceSpec | None:
         """Show the mosaic editor and return its validated enabled sequence."""
@@ -469,11 +502,22 @@ class MainWindow(QMainWindow):
             return None
         # Keep only accepted geometry; cancelling the editor preserves the previous run.
         self._cached_mosaic_spec = dialog.validated_spec
+        if dialog.validated_spec is not None:
+            try:
+                save_mosaic_settings(
+                    self.mosaic_settings_path,
+                    self.config.profile_name,
+                    dialog.validated_spec,
+                )
+            except ConfigurationError as exc:
+                # Remembering settings is a convenience and never blocks a run.
+                self._append_log(f"WARNING: mosaic settings not remembered: {exc}")
         return dialog.validated_spec
 
     def _run_mosaic(
         self,
         run_spec: MosaicSequenceSpec,
+        ready_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> None:
         worker: FunctionWorker
 
@@ -483,7 +527,7 @@ class MainWindow(QMainWindow):
             return
         try:
             # Constructor-level initialization guarantees settings occupy the first line.
-            settings = self.service.mosaic_audit_settings(run_spec)
+            settings = self.service.mosaic_audit_settings(run_spec, ready_moves)
             logger = MosaicAuditLogger(initial_settings=settings)
         except Exception as exc:
             self._show_error(f"Unable to create mosaic log: {exc}")
@@ -507,6 +551,7 @@ class MainWindow(QMainWindow):
                 run_spec,
                 worker.signals.progress.emit,
                 logger.log,
+                ready_moves,
             )
 
         worker = FunctionWorker(execute)
@@ -602,15 +647,22 @@ class MainWindow(QMainWindow):
         if self.connection_manager is not None:
             self.connection_manager.close_all()
         self.config = config
-        # A newly applied profile must start from its own defaults and coordinate context.
-        self._cached_mosaic_spec = None
+        # A newly applied profile starts from its own remembered settings, or its defaults.
+        self._cached_mosaic_spec, mosaic_message = self._load_mosaic_settings()
+        if mosaic_message:
+            self._append_log(mosaic_message)
         self.digital_service = DigitalIOService(config, digital_devices)
         self.acquisition_handshake = DaqTileHandshake(
             config.acquisition_handshake,
             self.digital_service,
         )
         slicing_lockout = self.service.mosaic_locked_for_slicing
-        self.service = MotionService(config, axes, self.acquisition_handshake)
+        # Re-read the envelope so edits to safety_zones.json apply with the new profile.
+        safety_zones, safety_message = self._load_safety_zones()
+        self._append_log(safety_message)
+        self.service = MotionService(
+            config, axes, self.acquisition_handshake, safety_zones=safety_zones
+        )
         # The stages stay physically prepared for slicing across a profile change.
         self.service.restore_slicing_lockout(slicing_lockout)
         self.connection_manager = manager
@@ -717,6 +769,30 @@ class MainWindow(QMainWindow):
             QMessageBox.question(self, title, text)
             is QMessageBox.StandardButton.Yes
         )
+
+    def _load_safety_zones(self) -> tuple[SafetyZoneConfig | None, str]:
+        """Load the safe-motion envelope; a failure leaves motion disabled (fail closed)."""
+        try:
+            zones = load_safety_zones(self.safety_zones_path)
+        except ConfigurationError as exc:
+            return None, (
+                f"ERROR: safety zones not loaded, all motion is disabled: {exc}"
+            )
+        return zones, f"Safety zones loaded from {self.safety_zones_path}"
+
+    def _load_mosaic_settings(self) -> tuple[MosaicSequenceSpec | None, str]:
+        """Load the active profile's remembered mosaic settings; failures fall back."""
+        try:
+            spec = load_mosaic_settings(
+                self.mosaic_settings_path,
+                self.config.profile_name,
+                self.config.mosaic.orientation,
+            )
+        except ConfigurationError as exc:
+            return None, f"WARNING: remembered mosaic settings ignored: {exc}"
+        if spec is None:
+            return None, ""
+        return spec, f"Restored mosaic settings for profile {self.config.profile_name!r}"
 
     def _show_error(self, message: str) -> None:
         self._append_log(f"ERROR: {message}")

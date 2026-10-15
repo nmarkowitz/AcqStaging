@@ -1,17 +1,24 @@
 from dataclasses import replace
 from math import isinf
+from pathlib import Path
 
 import pytest
 from PyQt6.QtWidgets import QApplication, QDockWidget, QPushButton
 from pytestqt.qtbot import QtBot
 
-from acq_staging.configuration import default_simulation_config
+from acq_staging.configuration import default_simulation_config, load_stage_presets
 from acq_staging.gui.axis_panel import AxisPanel
 from acq_staging.gui.dummy_acquirer_window import DummyAcquirerWindow
 from acq_staging.gui.main_window import MainWindow
 from acq_staging.gui.mosaic_setup_dialog import MosaicSetupDialog
 from acq_staging.gui.workers import FunctionWorker
-from acq_staging.models import AdapterType, AxisName, DigitalDirection, DigitalStatus
+from acq_staging.models import (
+    AdapterType,
+    AxisName,
+    DigitalDirection,
+    DigitalStatus,
+    StagePreset,
+)
 
 
 @pytest.mark.parametrize("second_enabled", [True, False])
@@ -49,8 +56,9 @@ def test_mosaic_settings_survive_reopening_and_cancel(
     assert window._get_mosaic_run_spec() is None
     assert window._get_mosaic_run_spec() is None
 
-    # Applying a fresh simulation profile clears settings from the previous context.
-    assert window._apply_configuration(default_simulation_config())
+    # A profile with no remembered settings starts from its own defaults.
+    other_profile = replace(default_simulation_config(), profile_name="Other Simulation")
+    assert window._apply_configuration(other_profile)
 
     def check_defaults(dialog: MosaicSetupDialog) -> int:
         assert dialog.safe_z_box.value() == 0.0
@@ -61,6 +69,55 @@ def test_mosaic_settings_survive_reopening_and_cancel(
 
     monkeypatch.setattr(MosaicSetupDialog, "exec", check_defaults)
     assert window._get_mosaic_run_spec() is None
+
+    # Re-applying the original profile restores its remembered settings.
+    assert window._apply_configuration(default_simulation_config())
+    monkeypatch.setattr(MosaicSetupDialog, "exec", cancel_edits)
+    assert window._get_mosaic_run_spec() is None
+
+
+def test_mosaic_settings_are_remembered_by_the_next_session(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "mosaic_settings.json"
+    first = MainWindow(mosaic_settings_path=path)
+    qtbot.addWidget(first)
+
+    def accept_settings(dialog: MosaicSetupDialog) -> int:
+        dialog.fields[0]["stop_x"].setValue(5.6)
+        dialog.fields[1]["rotation"].setValue(10.0)
+        dialog.safe_z_box.setValue(15.0)
+        dialog.resume_tile.setValue(2)
+        dialog._accept_valid_geometry()
+        return dialog.result()
+
+    monkeypatch.setattr(MosaicSetupDialog, "exec", accept_settings)
+    accepted = first._get_mosaic_run_spec()
+    assert accepted is not None and path.exists()
+    first.close()
+
+    # A new window (the next application session) opens the editor with those values.
+    second = MainWindow(mosaic_settings_path=path)
+    qtbot.addWidget(second)
+
+    def check_restored(dialog: MosaicSetupDialog) -> int:
+        assert dialog.build_spec() == accepted
+        dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(MosaicSetupDialog, "exec", check_restored)
+    assert second._get_mosaic_run_spec() is None
+
+
+def test_unreadable_mosaic_settings_fall_back_to_defaults(
+    qtbot: QtBot, tmp_path: Path
+) -> None:
+    path = tmp_path / "mosaic_settings.json"
+    path.write_text("not json", encoding="utf-8")
+    window = MainWindow(mosaic_settings_path=path)
+    qtbot.addWidget(window)
+    assert window._cached_mosaic_spec is None
+    assert "remembered mosaic settings ignored" in window.log.toPlainText()
 
 
 def test_main_window_starts_in_safe_simulation(qtbot: QtBot) -> None:
@@ -198,11 +255,17 @@ def test_full_mosaic_confirmation_passes_one_sequence(
     runs: list[object] = []
     monkeypatch.setattr(window, "_get_mosaic_run_spec", lambda: run_spec)
     monkeypatch.setattr(window, "_confirm", lambda _title, _text: True)
-    monkeypatch.setattr(window, "_run_mosaic", runs.append)
+    monkeypatch.setattr(window, "_run_mosaic", lambda spec, moves: runs.append((spec, moves)))
 
     window._confirm_mosaic(((), ()))
 
-    assert runs == [run_spec]
+    # The ready-for-imaging pose is visited in reversed imaging order: Z, rotation, Y, X.
+    ready = load_stage_presets(window.stage_presets_path).positions[StagePreset.IMAGING]
+    assert runs == [
+        (run_spec, tuple((axis, ready[axis]) for axis in (
+            AxisName.Z, AxisName.ROTATION, AxisName.Y, AxisName.X
+        )))
+    ]
 
 
 def test_single_tiling_confirmation_omits_second_geometry(
@@ -232,6 +295,7 @@ def test_single_tiling_confirmation_omits_second_geometry(
     assert "single-tiling" in title
     assert "Tiling 1:" in text
     assert "Tiling 2:" not in text
+    assert "ready-for-imaging position in this order: Z=" in text
 
 
 def test_dummy_acquirer_window_starts_disconnected_with_explicit_controls(

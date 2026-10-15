@@ -5,6 +5,7 @@ from dataclasses import replace
 from functools import partial
 
 import pytest
+from zone_helpers import permissive_zones
 
 from acq_staging.acquisition import DaqTileHandshake, DummyDataAcquirer
 from acq_staging.adapters.digital import SimulatedDigitalIODevice
@@ -62,7 +63,9 @@ def make_enabled_movement_services() -> tuple[
         {line: line == 0 for line in config.digital_io[DigitalDirection.OUTPUT].selected_lines}
     )
     handshake = DaqTileHandshake(config.acquisition_handshake, digital)
-    motion = MotionService(config, build_simulation_axes(config), handshake)
+    motion = MotionService(
+        config, build_simulation_axes(config), handshake, safety_zones=permissive_zones()
+    )
     motion.connect_all()
     motion.home_all()
     input_device = devices[DigitalDirection.INPUT]
@@ -181,6 +184,7 @@ def test_handshake_preflight_rejects_unknown_unrelated_outputs_before_motion() -
         config,
         build_simulation_axes(config),
         DaqTileHandshake(config.acquisition_handshake, digital),
+        safety_zones=permissive_zones(),
     )
     motion.connect_all()
     motion.home_all()

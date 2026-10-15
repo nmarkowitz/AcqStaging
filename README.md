@@ -31,8 +31,11 @@ This software controls physical motion hardware.
 - Movement and motion tests require the component to be homed.
 - Home and Motion Test buttons require confirmation.
 - Home All always uses `X -> Y -> Z -> Rotation` and stops if one component fails.
-- Physical travel limits are enforced by Zaber and Kinesis, not duplicated by
-  application-side clamps or destination checks.
+- Physical travel limits are enforced by Zaber and Kinesis. On top of them,
+  every move, homing, preset, motion test, and mosaic plan is checked against
+  the safe-motion envelope in `configs/safety_zones.json` (see
+  [Safety zone file](#safety-zone-file)). If that file is missing or invalid,
+  all motion and homing are refused.
 - Normal automated tests use simulations or vendor fakes, never physical hardware.
 - Connecting Digital Out never writes a default level; output changes require
   the explicit **Apply Pin States** action.
@@ -192,6 +195,13 @@ X -> Y -> Z -> Rotation
   positions, X/Y step sizes, and a fixed Z position. Tiling 1 is fixed at
   0 degrees; Tiling 2 has an editable rotation angle. **Run Tiling 2 after
   Tiling 1** is checked by default; clear it to acquire only Tiling 1.
+- **Ready-for-imaging approach**: before each tiling (Tiling 1, Tiling 2, and a
+  resumed tiling), the head moves to `positions.imaging` from
+  `configs/stage_presets.json`, one axis at a time in the reverse of
+  `imaging_order` (Z, rotation, Y, X for the default file). These moves are
+  part of the planning safety check, shown in the run confirmation, and
+  recorded in the audit log. Start Mosaic is refused if the preset file
+  cannot be loaded.
 - **Safe transition Z** is the Z position used before changing rotation between
   tilings. At safe Z, X and Y move to the previous tiling's center before rotation.
   After rotation reaches its target, Z moves to that tiling's fixed
@@ -395,6 +405,76 @@ never written by the GUI:
 The committed values are simulation placeholders. Replace them with reviewed
 laboratory positions before using a hardware profile.
 
+### Safety zone file
+
+`configs/safety_zones.json` defines where the scan head may go. It is read at
+startup and whenever a profile is applied, and the GUI never writes it. All
+values are controller-home millimetres or degrees, and a smaller Z is the safer
+direction.
+
+```json
+{
+  "schema_version": 1,
+  "x_range_mm": [0.0, 300.0],
+  "y_range_mm": [0.0, 300.0],
+  "z_min_mm": 0.0,
+  "z_safe_rotation_mm": 20.0,
+  "rotation_range_deg": [-30.0, 30.0],
+  "low_y_zone": {"y_below_mm": 40.0, "z_below_mm": 20.0, "rotation_tolerance_deg": 0.05},
+  "z_limit_by_rotation": [
+    {"rotation_deg": -30.0, "max_z_mm": 60.0},
+    {"rotation_deg": 0.0, "max_z_mm": 100.0},
+    {"rotation_deg": 30.0, "max_z_mm": 60.0}
+  ],
+  "home_positions": {"x": 0.0, "y": 0.0, "z": 0.0, "rotation": 0.0}
+}
+```
+
+A pose `[x, y, z, theta]` is allowed only when all of these hold:
+
+- X is in `x_range_mm` `[x1, x2]`, Y in `y_range_mm` `[y1, y3]`, Z is at
+  least `z_min_mm` (z1), and rotation is in `rotation_range_deg`. Linear values
+  must lie within 0-300 mm. There is no fixed Z maximum: the upper bound comes
+  from the low-Y arm or the lookup table below.
+- **Low-Y arm**: while Y < `y_below_mm` (y2), Z must be strictly below
+  `z_below_mm` (z2) and rotation must be 0 within `rotation_tolerance_deg`.
+  The file requires y1 < y2 < y3 and z1 < z2.
+- **Rotation-dependent Z limit**: while Y >= y2, Z must not exceed `max_z_mm`
+  interpolated linearly between the `z_limit_by_rotation` rows. The rows must
+  be in increasing rotation order, must cover the whole rotation range, and
+  each `max_z_mm` must be above z1 and at most 300.
+- **Rotation-safe height**: any rotation move requires Z <= `z_safe_rotation_mm`
+  before it starts (Z does not change while rotating). The value must be
+  between z1 and 300. A mosaic's safe transition Z must therefore be at or
+  below it, or Start Mosaic is refused during planning.
+
+Together these make an L-shaped safe region in Y-Z.
+
+Every motion command moves one axis in a straight line. The whole line is
+checked, not just its end: a Y move that crosses y2, or a rotation that passes
+a lower table row, is refused even if both ends are safe. The checks run in
+`MotionService`, so the GUI, diagnostics, and scripts all get them:
+
+- Each jog, absolute move, preset step, and mosaic step is checked just
+  before it is commanded.
+- **Prepare for Imaging/Slicing** checks its whole ordered path before the
+  first move.
+- **Start Mosaic** replays the full run (rotation transitions and every tile,
+  from the resume point) during planning, before the DAQ handshake or any
+  motion starts.
+- **Motion Test** uses only a direction whose move stays inside the envelope.
+- **Home** and **Home All** treat homing as a straight move to
+  `home_positions`. Home All checks the whole `X -> Y -> Z -> Rotation`
+  sequence before homing anything and refuses if any step would be unsafe.
+  Move or home axes individually first.
+
+The checks need all four positions. A disabled, disconnected, or unreadable
+axis makes every move and homing fail. Positions of unhomed axes are trusted as
+the controller reports them.
+
+The committed values are simulation placeholders. Measure and review the real
+envelope before using a hardware profile.
+
 ### Digital I/O settings
 
 Both `digital_in` and `digital_out` entries support:
@@ -418,10 +498,13 @@ The profile stores defaults for the **Start Mosaic** setup window. Per-run edits
 do not change the active profile or a saved JSON file.
 
 Settings accepted with **Review Full Motion** are remembered when **Start Mosaic**
-is reopened during the same application session, including both tilings, the
-optional second-tiling choice, safe Z, and resume controls. Cancelled edits do not
-replace these settings. Applying a profile or restarting the application resets
-the remembered settings. Every run still requires motion review and confirmation.
+is reopened, including both tilings, the optional second-tiling choice, safe Z,
+and resume controls. They are saved to `cache/mosaic_settings.json` (git-ignored)
+per profile name, so they survive restarting the application, and applying a
+profile restores that profile's last accepted settings (or its defaults if none).
+Cancelled edits do not replace these settings. A missing or unreadable cache file
+only means the editor opens with profile defaults. Every run still requires
+motion review and confirmation.
 
 Profile defaults include:
 
@@ -651,7 +734,8 @@ Remove-Item Env:QT_QPA_PLATFORM
 | `test_mosaic_setup_dialog.py` | Two-tiling geometry, endpoint rounding, simulation limits, and unbounded hardware fields. |
 | `test_stage_presets.py` | Preset file validation and round trip, reversed slicing order, sequential moves, connection/homing/limit preflight, failure stop, and Prepare button confirmation. |
 | `test_mosaic_logging.py` | Timestamped mosaic filename and chronological event format. |
-| `test_diagnostics.py` | Non-motion diagnostics and the acknowledgement required for home or motion. |
+| `test_diagnostics.py` | Non-motion diagnostics, the acknowledgement required for home or motion, and safety-zone refusal of single-component homing. |
+| `test_safety_zones.py` | Safety zone file validation and round trip, the low-Y arm and rotation-dependent Z limit, whole-path move checks, and refusal of unsafe moves, presets, motion tests, mosaic plans, and homing before any motion. |
 | `test_zaber_adapter.py` | Serial-number matching, model/device-limit validation, Zaber units, nonblocking command arguments, and connection cleanup using fakes. |
 | `test_thorlabs_adapter.py` | BSC101 controller/channel lifecycle, exact actuator-settings validation, cleanup, and callback movement using fakes. |
 | `test_digital_adapter.py` | Whole-port bitmask reads and selected multi-pin writes with NI-DAQ fakes. |
@@ -716,6 +800,12 @@ acq-staging-diagnostic `
 Although this example is simulated, the same acknowledgement is required so
 the command cannot accidentally be reused against hardware without an obvious
 motion warning.
+
+The diagnostic connects only the selected component. The safety-zone check
+needs all four positions, so `--home` and `--motion-test` are refused with
+"position unknown". Use the GUI with every component connected for homing and
+motion tests. `--safety-zones PATH` selects a different envelope file. Read-only
+diagnostics still work when that file is missing.
 
 ## Real hardware diagnostics
 

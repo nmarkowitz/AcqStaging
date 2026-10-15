@@ -24,11 +24,13 @@ from acq_staging.models import (
 from acq_staging.models import (
     LimitsConfig as LimitsConfig,
 )
+from acq_staging.safety_zones import SafetyZoneConfig, ZLimitPoint
 
 SCHEMA_VERSION = 7
 DUMMY_ACQUIRER_SCHEMA_VERSION = 1
 STAGE_PRESETS_SCHEMA_VERSION = 1
 DEFAULT_STAGE_PRESETS_PATH = Path(__file__).resolve().parents[2] / "configs" / "stage_presets.json"
+DEFAULT_SAFETY_ZONES_PATH = Path(__file__).resolve().parents[2] / "configs" / "safety_zones.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,6 +434,11 @@ class StagePresetsConfig:
             return self.imaging_order
         return tuple(reversed(self.imaging_order))
 
+    def mosaic_ready_moves(self) -> tuple[tuple[AxisName, float], ...]:
+        """Return the imaging pose in reversed imaging order, used before each tiling."""
+        targets = self.positions[StagePreset.IMAGING]
+        return tuple((axis, targets[axis]) for axis in reversed(self.imaging_order))
+
     def moves(self, preset: StagePreset) -> tuple[tuple[AxisName, float], ...]:
         """Return ordered absolute controller-home destinations for one preset."""
         targets = self.positions[preset]
@@ -675,6 +682,86 @@ def load_stage_presets(path: str | Path = DEFAULT_STAGE_PRESETS_PATH) -> StagePr
 
 def save_stage_presets(config: StagePresetsConfig, path: str | Path) -> None:
     """Atomically save a validated imaging/slicing preset file."""
+    config.validate()
+    _atomic_save(config.to_dict(), path)
+
+
+def _parse_range(value: object, field: str) -> tuple[float, float]:
+    if not isinstance(value, list) or len(value) != 2:
+        raise ConfigurationError(f"{field}: expected [minimum, maximum]")
+    return (
+        _parse_preset_position(value[0], f"{field}[0]"),
+        _parse_preset_position(value[1], f"{field}[1]"),
+    )
+
+
+def safety_zones_from_dict(raw: object) -> SafetyZoneConfig:
+    """Parse and validate a safe-motion envelope dictionary."""
+    data = _mapping(raw, "safety zones")
+    try:
+        low_y = _mapping(data["low_y_zone"], "low_y_zone")
+        table = data["z_limit_by_rotation"]
+        if not isinstance(table, list):
+            raise ConfigurationError("z_limit_by_rotation: expected a list of rows")
+        rows = [_mapping(row, f"z_limit_by_rotation[{index}]") for index, row in enumerate(table)]
+        homes = _mapping(data["home_positions"], "home_positions")
+        version = data["schema_version"]
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise ConfigurationError("schema_version: expected an integer")
+        config = SafetyZoneConfig(
+            schema_version=version,
+            x_range_mm=_parse_range(data["x_range_mm"], "x_range_mm"),
+            y_range_mm=_parse_range(data["y_range_mm"], "y_range_mm"),
+            z_min_mm=_parse_preset_position(data["z_min_mm"], "z_min_mm"),
+            z_safe_rotation_mm=_parse_preset_position(
+                data["z_safe_rotation_mm"], "z_safe_rotation_mm"
+            ),
+            rotation_range_deg=_parse_range(data["rotation_range_deg"], "rotation_range_deg"),
+            low_y_below_mm=_parse_preset_position(
+                low_y["y_below_mm"], "low_y_zone.y_below_mm"
+            ),
+            low_y_z_below_mm=_parse_preset_position(
+                low_y["z_below_mm"], "low_y_zone.z_below_mm"
+            ),
+            rotation_tolerance_deg=_parse_preset_position(
+                low_y["rotation_tolerance_deg"], "low_y_zone.rotation_tolerance_deg"
+            ),
+            z_limit_by_rotation=tuple(
+                ZLimitPoint(
+                    _parse_preset_position(
+                        row["rotation_deg"], f"z_limit_by_rotation[{index}].rotation_deg"
+                    ),
+                    _parse_preset_position(
+                        row["max_z_mm"], f"z_limit_by_rotation[{index}].max_z_mm"
+                    ),
+                )
+                for index, row in enumerate(rows)
+            ),
+            home_positions={
+                AxisName(axis): _parse_preset_position(value, f"home_positions.{axis}")
+                for axis, value in homes.items()
+            },
+        )
+    except KeyError as exc:
+        raise ConfigurationError(f"safety zones: missing {exc}") from exc
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config.validate()
+    return config
+
+
+def load_safety_zones(path: str | Path = DEFAULT_SAFETY_ZONES_PATH) -> SafetyZoneConfig:
+    """Load and validate the safe-motion envelope file."""
+    zones_path = Path(path)
+    try:
+        raw = json.loads(zones_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigurationError(f"{zones_path}: {exc}") from exc
+    return safety_zones_from_dict(raw)
+
+
+def save_safety_zones(config: SafetyZoneConfig, path: str | Path) -> None:
+    """Atomically save a validated safe-motion envelope file."""
     config.validate()
     _atomic_save(config.to_dict(), path)
 

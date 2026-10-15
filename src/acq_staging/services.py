@@ -30,6 +30,7 @@ from acq_staging.models import (
     Pose,
     StagePreset,
 )
+from acq_staging.safety_zones import SafetyZoneConfig
 
 
 class TileAcquisitionHandshake(Protocol):
@@ -66,10 +67,14 @@ class MotionService:
         config: AppConfig,
         axes: dict[AxisName, MotionAxis],
         acquisition_handshake: TileAcquisitionHandshake | None = None,
+        *,
+        safety_zones: SafetyZoneConfig | None,
     ) -> None:
         self.config = config
         self.axes = axes
         self.acquisition_handshake = acquisition_handshake
+        # None means safety_zones.json failed to load: every move and home is refused.
+        self.safety_zones = safety_zones
         self._pose = Pose.empty()
         self._mosaic_stop = threading.Event()
         self._mosaic_pause = threading.Event()
@@ -129,6 +134,10 @@ class MotionService:
                 self.disconnect(axis)
 
     def home(self, axis: AxisName) -> None:
+        # Homing travels in a straight line to the configured home position; check that path.
+        self._require_safe(
+            [(axis, self._zones().home_positions[axis])], f"homing {axis.value}"
+        )
         self._axis(axis).home()
         self.refresh_position(axis)
 
@@ -143,6 +152,16 @@ class MotionService:
                 raise MotionSafetyError(f"{axis.value}: disabled; Home All requires every axis")
             if not self._axis(axis).status().connected:
                 raise MotionSafetyError(f"{axis.value}: not connected")
+        # Check the whole X, Y, Z, Rotation homing path before any axis moves. The locked
+        # order is kept; an unsafe step must be resolved by moving or homing axes manually.
+        homes = self._zones().home_positions
+        try:
+            self._require_safe([(axis, homes[axis]) for axis in HOME_ORDER], "Home All step")
+        except MotionSafetyError as exc:
+            raise MotionSafetyError(
+                f"{exc}. Move the axes to a pose from which homing is safe, or home axes "
+                "individually, before Home All"
+            ) from exc
         completed: list[AxisName] = []
         for axis in HOME_ORDER:
             if on_progress is not None:
@@ -158,6 +177,8 @@ class MotionService:
         # Simulations enforce their synthetic range while hardware delegates to its vendor.
         if limits is not None and not limits.contains(destination):
             raise MotionSafetyError(f"{axis.value}: destination outside simulation limits")
+        # Every commanded move (jog, preset step, mosaic step) passes the safe-zone check.
+        self._require_safe([(axis, destination)], f"{axis.value} move")
         adapter.move_absolute(destination)
         self.refresh_position(axis)
 
@@ -207,13 +228,23 @@ class MotionService:
         # Prefer positive travel, falling back to negative travel near the upper limit.
         candidates = (start + distance, start - distance)
         limits = adapter.get_limits()
-        target = (
-            candidates[0]
-            if limits is None
-            else next((value for value in candidates if limits.contains(value)), None)
+        # The return leg retraces the same straight segment, so one zone check covers both.
+        zones = self._zones()
+        pose = self._known_pose()
+        target = next(
+            (
+                value
+                for value in candidates
+                if (limits is None or limits.contains(value))
+                and not zones.move_violations(pose, axis, value)
+            ),
+            None,
         )
         if target is None:
-            raise MotionSafetyError(f"{axis.value}: no safe direction for motion test")
+            raise MotionSafetyError(
+                f"{axis.value}: no direction for the motion test stays inside the limits "
+                "and safety zones"
+            )
         # Always request return-to-start even if destination verification fails.
         try:
             adapter.move_absolute(target)
@@ -252,6 +283,8 @@ class MotionService:
                         f"{axis.value}: preset destination {destination} is outside "
                         "simulation limits"
                     )
+            # The whole ordered preset path must stay inside the safety zones.
+            self._require_safe(moves, "preset step")
             if preset is StagePreset.SLICING:
                 # Any slicing motion, even a partial one, invalidates the imaging layout.
                 self._slicing_lockout = True
@@ -355,8 +388,13 @@ class MotionService:
     def plan_mosaic_sequence(
         self,
         spec: MosaicSequenceSpec,
+        ready_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> tuple[list[MosaicTile], ...]:
-        """Preflight every transition and tile before the first motion command."""
+        """Preflight every transition and tile before the first motion command.
+
+        ``ready_moves`` are ordered absolute moves to the ready-for-imaging pose that run
+        before each tiling starts.
+        """
         # A full run never bypasses connection or homing for any participating axis.
         disconnected, unhomed = self.mosaic_readiness()
         if disconnected:
@@ -396,15 +434,66 @@ class MotionService:
                             f"tiling {number} tile ({tile.x_index}, {tile.y_index}) places "
                             f"{axis.value}={destination} outside simulation limits"
                         )
+        # Replay the exact run order from the current pose so no transition or tile can
+        # enter an exclusion zone; the run is refused before the handshake or any motion.
+        for axis, destination in ready_moves:
+            limits = self.axis_limits(axis)
+            if limits is not None and not limits.contains(destination):
+                raise MotionSafetyError(
+                    f"ready-for-imaging {axis.value}={destination} is outside simulation limits"
+                )
+        self._require_safe(
+            self._planned_sequence_moves(spec, planned, ready_moves), "mosaic step"
+        )
         return planned
+
+    def _planned_sequence_moves(
+        self,
+        spec: MosaicSequenceSpec,
+        planned: tuple[list[MosaicTile], ...],
+        ready_moves: Sequence[tuple[AxisName, float]] = (),
+    ) -> list[tuple[AxisName, float]]:
+        """Return the ordered moves run_mosaic_sequence will command, from the resume point.
+
+        Keep in step with ``_move_to_ready``, ``_transition_to_tiling`` and ``_run_tiling``;
+        if they diverge, the live check in ``move_absolute`` still refuses an unsafe step.
+        """
+        tolerance = self.config.components[AxisName.ROTATION].motion.position_tolerance
+        rotation = self._known_pose()[AxisName.ROTATION]
+        moves: list[tuple[AxisName, float]] = []
+        for tiling_index in range(spec.resume_tiling - 1, len(spec.tilings)):
+            tiling = spec.tilings[tiling_index]
+            moves.extend(ready_moves)
+            for axis, destination in ready_moves:
+                if axis is AxisName.ROTATION:
+                    rotation = destination
+            if abs(rotation - tiling.rotation_deg) > tolerance:
+                moves.append((AxisName.Z, spec.safe_transition_z_mm))
+                if tiling_index > 0:
+                    previous = spec.tilings[tiling_index - 1]
+                    moves.append((AxisName.X, previous.begin_x_mm))
+                    moves.append((AxisName.Y, previous.begin_y_mm))
+                moves.append((AxisName.ROTATION, tiling.rotation_deg))
+                rotation = tiling.rotation_deg
+            moves.append((AxisName.Z, tiling.z_mm))
+            start_tile = spec.resume_tile if tiling_index + 1 == spec.resume_tiling else 1
+            for tile in planned[tiling_index][start_tile - 1 :]:
+                moves.append((AxisName.Y, tile.y_mm))
+                moves.append((AxisName.X, tile.x_mm))
+        return moves
 
     def run_mosaic_sequence(
         self,
         spec: MosaicSequenceSpec,
         on_progress: Callable[[MosaicProgress], None] | None = None,
         on_event: Callable[[str, dict[str, object]], None] | None = None,
+        ready_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> tuple[list[MosaicTile], ...]:
-        """Run enabled preflighted tilings sequentially under one timeout and handshake."""
+        """Run enabled preflighted tilings sequentially under one timeout and handshake.
+
+        Before each tiling the head first visits the ready-for-imaging pose through the
+        ordered ``ready_moves``.
+        """
         if self._slicing_lockout:
             raise MotionSafetyError(SLICING_LOCKOUT_MESSAGE)
         if not self._mosaic_lock.acquire(blocking=False):
@@ -415,7 +504,7 @@ class MotionService:
         handshake_started = False
         active_tiling: int | None = None
         try:
-            planned = self.plan_mosaic_sequence(spec)
+            planned = self.plan_mosaic_sequence(spec, ready_moves)
             handshake = self.acquisition_handshake
             if handshake is not None and handshake.enabled:
                 # DAQ ownership is acquired once and retained across all enabled tilings.
@@ -440,6 +529,7 @@ class MotionService:
                             "absolute_rotation_deg": tiling.rotation_deg,
                         },
                     )
+                self._move_to_ready(tiling_number, ready_moves, on_event)
                 self._transition_to_tiling(
                     tiling_number, tiling, spec.safe_transition_z_mm, on_event,
                     spec.tilings[tiling_index - 1] if tiling_index > 0 else None,
@@ -505,6 +595,24 @@ class MotionService:
         for axis in HOME_ORDER:
             with suppress(Exception):
                 self.stop(axis)
+
+    def _move_to_ready(
+        self,
+        tiling_number: int,
+        ready_moves: Sequence[tuple[AxisName, float]],
+        on_event: Callable[[str, dict[str, object]], None] | None,
+    ) -> None:
+        """Visit the ready-for-imaging pose, one axis at a time, before a tiling."""
+        if not ready_moves:
+            return
+        if on_event is not None:
+            on_event("READY_POSITION_START", {"tiling": tiling_number})
+        for axis, destination in ready_moves:
+            self._move_sequence_axis(
+                axis, destination, tiling_number, None, "ready_for_imaging", on_event
+            )
+        if on_event is not None:
+            on_event("READY_POSITION_COMPLETE", {"tiling": tiling_number})
 
     def _transition_to_tiling(
         self,
@@ -702,7 +810,11 @@ class MotionService:
                 },
             )
 
-    def mosaic_audit_settings(self, spec: MosaicSequenceSpec) -> dict[str, object]:
+    def mosaic_audit_settings(
+        self,
+        spec: MosaicSequenceSpec,
+        ready_moves: Sequence[tuple[AxisName, float]] = (),
+    ) -> dict[str, object]:
         """Build the complete settings preamble for a mosaic audit log."""
         # Every per-run destination is an absolute controller-home coordinate.
         tilings = [
@@ -769,6 +881,10 @@ class MotionService:
                 },
             },
             "safe_transition_absolute_z_mm": spec.safe_transition_z_mm,
+            "ready_for_imaging_moves": [
+                {"axis": axis.value, "absolute_destination": destination}
+                for axis, destination in ready_moves
+            ],
             "resume_tiling": spec.resume_tiling,
             "resume_tile": spec.resume_tile,
             "run_tiling_two": spec.run_tiling_two,
@@ -834,6 +950,46 @@ class MotionService:
             return self.axes[axis]
         except KeyError as exc:
             raise AdapterError(f"{axis.value}: no adapter configured") from exc
+
+    def _zones(self) -> SafetyZoneConfig:
+        """Return the loaded envelope; without one, every motion command is refused."""
+        if self.safety_zones is None:
+            raise MotionSafetyError(
+                "safety zones are not loaded; motion is disabled until safety_zones.json "
+                "loads without errors"
+            )
+        return self.safety_zones
+
+    def _known_pose(self) -> dict[AxisName, float]:
+        """Read fresh positions from all four axes; unknown positions fail closed."""
+        pose: dict[AxisName, float] = {}
+        for axis in HOME_ORDER:
+            adapter = self.axes.get(axis)
+            if (
+                not self.config.components[axis].enabled
+                or adapter is None
+                or not adapter.status().connected
+            ):
+                raise MotionSafetyError(
+                    f"{axis.value}: position unknown (disabled or disconnected); the safety "
+                    "zone check needs X, Y, Z, and rotation positions"
+                )
+            pose[axis] = adapter.get_position()
+        return pose
+
+    def _require_safe(
+        self,
+        moves: Sequence[tuple[AxisName, float]],
+        label: str = "move",
+        start: dict[AxisName, float] | None = None,
+    ) -> None:
+        """Refuse an ordered move list if any straight segment leaves the safe zone."""
+        zones = self._zones()
+        violation = zones.sequence_violation(
+            start if start is not None else self._known_pose(), moves, label
+        )
+        if violation is not None:
+            raise MotionSafetyError(violation)
 
     def _set_pose_value(self, axis: AxisName, value: float | None) -> None:
         # Replace the immutable pose field matching fixed [x, y, z, theta] order.

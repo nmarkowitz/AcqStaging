@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "x_range_mm": [0.0, 250.0],
+  "y_range_mm": [0.0, 100.0],
+  "z_min_mm": 0.0,
+  "z_safe_rotation_mm": 70.0,
+  "rotation_range_deg": [-5.0, 20.0],
+  "low_y_zone": {
+    "y_below_mm": 40.0,
+    "z_below_mm": 20.0,
+    "rotation_tolerance_deg": 0.05
+  },
+  "z_limit_by_rotation": [
+    {"rotation_deg": -5.0, "max_z_mm": 85.5},
+    {"rotation_deg": 0.0, "max_z_mm": 85.0},
+    {"rotation_deg": 10.0, "max_z_mm": 86.0},
+    {"rotation_deg": 20.0, "max_z_mm": 91.0}
+  ],
+  "home_positions": {
+    "x": 0.0,
+    "y": 0.0,
+    "z": 0.0,
+    "rotation": 0.0
+  }
+}

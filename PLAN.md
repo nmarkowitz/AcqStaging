@@ -29,6 +29,10 @@
 - Normal tests use simulation or mocks.
 - Between tilings, a required rotation change follows safe Z, then the previous
   tiling's XY midpoint, then rotation, then acquisition Z; this also applies on resume.
+- Every move, homing, preset, motion test, and mosaic plan must stay inside the
+  envelope in `configs/safety_zones.json`. The checks live in `MotionService`.
+  They need all four positions, fail closed when the file is missing or invalid,
+  and check the whole straight-line path of each single-axis move.
 
 ## Verified API ledger
 
@@ -277,6 +281,18 @@ Hardware-marked tests are never run without an explicit user request.
   Mosaic. The reverse direction is unrestricted.
 - [ ] Run the complete simulated suite, Ruff, and mypy (blocked by the same
   pre-existing failures noted below).
+
+### Phase 25 — Safe-motion envelope
+
+- [x] Add a versioned `configs/safety_zones.json` holding:
+  - X/Y/Z/rotation ranges;
+  - a low-Y arm (Y < y2 requires Z < z2 and rotation 0);
+  - a rotation-to-max-Z lookup table, interpolated linearly, that applies at Y >= y2;
+  - home positions.
+- [x] Check whole single-axis paths before every `move_absolute`, motion test,
+  preset path, mosaic plan replay, Home, and Home All.
+- [x] Fail closed on unknown positions and on a missing or invalid file.
+- [ ] Replace the placeholder envelope with measured laboratory values.
 
 ## Current session
 

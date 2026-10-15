@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from PyQt6.QtWidgets import QPushButton
 from pytestqt.qtbot import QtBot
+from zone_helpers import permissive_zones
 
 from acq_staging.adapters.simulated import SimulatedMotionAxis
 from acq_staging.configuration import (
@@ -38,7 +39,7 @@ class RecordingService(MotionService):
 
     def __init__(self) -> None:
         config = default_simulation_config()
-        super().__init__(config, build_simulation_axes(config))
+        super().__init__(config, build_simulation_axes(config), safety_zones=permissive_zones())
         self.commanded: list[tuple[AxisName, float]] = []
         self.stopped: list[AxisName] = []
 
@@ -141,8 +142,10 @@ def test_preset_moves_axes_sequentially_in_order() -> None:
 
 def test_preset_requires_connected_axes_before_any_motion() -> None:
     service = RecordingService()
-    service.connect(AxisName.Z)
+    # Homing needs every position for the safety-zone check; X is disconnected afterwards.
+    service.connect_all()
     service.home(AxisName.Z)
+    service.disconnect(AxisName.X)
 
     with pytest.raises(MotionSafetyError, match="x: not connected"):
         service.move_to_preset(((AxisName.Z, 5.0), (AxisName.X, 5.0)))
@@ -260,6 +263,8 @@ def test_start_mosaic_button_follows_slicing_lockout(
     path.write_text(json.dumps(preset_data()), encoding="utf-8")
     window = MainWindow(stage_presets_path=path)
     qtbot.addWidget(window)
+    # These presets rotate at Y=0, which any real envelope forbids; test only orchestration.
+    window.service.safety_zones = permissive_zones()
     window.poll_timer.stop()
     window.service.connect_all()
     window.service.home_all()
@@ -328,6 +333,8 @@ def test_prepare_runs_ordered_preset_in_worker(
     path.write_text(json.dumps(preset_data()), encoding="utf-8")
     window = MainWindow(stage_presets_path=path)
     qtbot.addWidget(window)
+    # These presets rotate at Y=0, which any real envelope forbids; test only orchestration.
+    window.service.safety_zones = permissive_zones()
     window.poll_timer.stop()
     window.service.connect_all()
     window.service.home_all()
