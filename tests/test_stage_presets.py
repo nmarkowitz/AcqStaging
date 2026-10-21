@@ -20,7 +20,7 @@ from acq_staging.errors import AdapterError, ConfigurationError, MotionSafetyErr
 from acq_staging.factory import build_simulation_axes
 from acq_staging.gui.main_window import MainWindow
 from acq_staging.models import AxisName, StagePreset
-from acq_staging.services import MotionService
+from acq_staging.services import SLICING_LOCKOUT_MESSAGE, MotionService
 
 
 def preset_data() -> dict[str, Any]:
@@ -221,6 +221,33 @@ def test_slicing_blocks_mosaic_until_imaging_completes() -> None:
     assert not service.mosaic_locked_for_slicing
 
 
+def test_slicing_blocks_all_motion_until_imaging_completes() -> None:
+    service = ready_service()
+    presets = stage_presets_from_dict(preset_data())
+    service.move_to_preset(presets.moves(StagePreset.SLICING), preset=StagePreset.SLICING)
+    before = service.refresh_pose().as_vector()
+
+    refused: list[Callable[[], object]] = [
+        lambda: service.move_absolute(AxisName.X, 1.0),
+        lambda: service.move_relative(AxisName.ROTATION, 1.0),
+        lambda: service.home(AxisName.Z),
+        lambda: service.home_all(),
+        lambda: service.motion_test(AxisName.Y),
+        # Re-running Prepare for Slicing is refused too; only imaging may move.
+        lambda: service.move_to_preset(
+            presets.moves(StagePreset.SLICING), preset=StagePreset.SLICING
+        ),
+    ]
+    for request in refused:
+        with pytest.raises(MotionSafetyError, match="Prepare for Imaging"):
+            request()
+    assert service.refresh_pose().as_vector() == before
+
+    service.move_to_preset(presets.moves(StagePreset.IMAGING), preset=StagePreset.IMAGING)
+    assert not service.mosaic_locked_for_slicing
+    service.move_relative(AxisName.X, 1.0)
+
+
 def test_imaging_does_not_block_mosaic() -> None:
     service = ready_service()
     moves = stage_presets_from_dict(preset_data()).moves(StagePreset.IMAGING)
@@ -284,11 +311,27 @@ def test_start_mosaic_button_follows_slicing_lockout(
     assert "Prepare for Imaging" in errors[-1]
     assert not window._workers
 
+    # Panel motion buttons show the lockout error without starting a worker or confirming.
+    monkeypatch.setattr(window, "_confirm", lambda _title, _text: pytest.fail("confirmed"))
+    panel_requests: list[Callable[[], object]] = [
+        lambda: window.request_relative_move(AxisName.X, 1.0),
+        lambda: window.request_absolute_move(AxisName.Y, 1.0),
+        lambda: window.request_home(AxisName.Z),
+        lambda: window.request_home_all(),
+        lambda: window.request_motion_test(AxisName.ROTATION),
+        lambda: window.request_stage_preset(StagePreset.SLICING),
+    ]
+    for panel_request in panel_requests:
+        panel_request()
+        assert errors[-1] == SLICING_LOCKOUT_MESSAGE
+        assert not window._workers
+    errors.clear()
+    monkeypatch.setattr(window, "_confirm", lambda _title, _text: True)
+
     window.request_stage_preset(StagePreset.IMAGING)
     qtbot.waitUntil(lambda: not window._workers, timeout=5000)
     assert start_mosaic.isEnabled()
-    assert errors == ["Prepare for Slicing was run; press Prepare for Imaging "
-                      "before starting a mosaic"]
+    assert errors == []
 
 
 def test_window_exposes_prepare_buttons(qtbot: QtBot) -> None:

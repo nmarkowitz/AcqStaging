@@ -184,12 +184,15 @@ X -> Y -> Z -> Rotation
   before the first move. A failed, stopped, or short move ends the sequence,
   requests a stop from every listed axis, and shows an error. Nothing is retried.
   See [Stage preset file](#stage-preset-file).
-- Once **Prepare for Slicing** starts moving, **Start Mosaic** is disabled
-  (and the service refuses any mosaic run) until **Prepare for Imaging**
-  completes successfully. A slicing sequence that fails partway still blocks
-  mosaics; one that fails its preflight checks before moving does not. Prepare
-  for Imaging never blocks Prepare for Slicing. The lockout carries across
-  profile changes but resets when the application restarts.
+- Once **Prepare for Slicing** starts moving, all stage and rotation motion is
+  locked out until **Prepare for Imaging** completes successfully. Jogs,
+  absolute moves, motion tests, Home and Home All on the panels, another
+  Prepare for Slicing, and **Start Mosaic** (disabled) all show an error
+  instead of moving, and the service refuses them too, so scripts are covered.
+  Prepare for Imaging is the only motion allowed; Stop always works. A slicing
+  sequence that fails partway still locks motion; one that fails its preflight
+  checks before moving does not. The lockout carries across profile changes but
+  resets when the application restarts.
 - **Start Mosaic** opens one setup window with a required Tiling 1 and an
   optional Tiling 2. Each tiling has independent X/Y beginning and end
   positions, X/Y step sizes, and a fixed Z position. Tiling 1 is fixed at
@@ -534,6 +537,14 @@ to the next fixed acquisition position. The center is the midpoint of the previo
 tiling's normalized XY endpoints, including when resuming at Tiling 2. No centering
 move is added when rotation stays unchanged or when entering Tiling 1. The successful
 run ends at the last enabled tiling's last tile rather than returning home.
+
+The progress view and the setup summaries draw each tiling in the acquisition
+frame that stitching uses (linc-convert/opticstream, `snake-by-columns`,
+`up-right`), not the stage's physical layout: tile 1 is bottom-left and tiles
+run up each column, then one column to the right. Each stage row becomes one
+drawn column, so a tiling of N stage columns by M stage rows shows as M columns
+by N rows. Use those displayed counts for opticstream's `grid_size_x` (columns)
+and `grid_size_y` (rows). Stage motion order is unchanged.
 
 The legacy tilt-mosaic, vibratome, dual-Z, cut, notification, and acquisition
 parameters are intentionally excluded. Only acquisition coordination signals are in scope.

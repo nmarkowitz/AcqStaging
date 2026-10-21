@@ -5,6 +5,7 @@ from pytestqt.qtbot import QtBot
 from acq_staging.gui.mosaic_progress_dialog import (
     COMPLETE_COLOR,
     CURRENT_COLOR,
+    PENDING_COLOR,
     RESUMED_COLOR,
     MosaicOverview,
     MosaicProgressDialog,
@@ -73,16 +74,17 @@ def test_single_view_colors_tiles_and_switches_to_current_tiling(qtbot: QtBot) -
 
     view.update_progress(progress(2, MosaicTilePhase.CURRENT))
     assert len(view.findChildren(MosaicOverview)) == 1
-    assert view.overview.tile_color((1, 0)) == CURRENT_COLOR
+    # Viewer (x, y): tile 2 sits directly above tile 1 at bottom-left (0, 2).
+    assert view.overview.tile_color((0, 1)) == CURRENT_COLOR
     assert "Tiling 1" in view.status_label.text()
 
     view.update_progress(progress(2, MosaicTilePhase.COMPLETE))
-    assert view.overview.tile_color((1, 0)) == COMPLETE_COLOR
+    assert view.overview.tile_color((0, 1)) == COMPLETE_COLOR
 
     # The same widget is reset to Tiling 2 when its first progress arrives.
     view.update_progress(progress(1, MosaicTilePhase.CURRENT, tiling_number=2))
     assert view.overview.spec == sequence().tiling_two
-    assert view.overview.tile_color((0, 0)) == CURRENT_COLOR
+    assert view.overview.tile_color((0, 2)) == CURRENT_COLOR
     assert "Tiling 2" in view.tiling_group.title()
 
 
@@ -93,7 +95,7 @@ def test_resume_from_tiling_two_marks_all_prior_work(qtbot: QtBot) -> None:
 
     assert view.axis_labels[AxisName.X].text() == "1.0000"
     assert view.overview.spec == sequence().tiling_two
-    assert view.overview.tile_color((0, 0)) == RESUMED_COLOR
+    assert view.overview.tile_color((0, 2)) == RESUMED_COLOR
     assert view.cancel_button.isEnabled()
 
 
@@ -149,7 +151,7 @@ def test_large_tilings_fit_without_scroll_or_child_tiles(qtbot: QtBot) -> None:
 
     assert view.findChild(QScrollArea) is None
     assert len(view.findChildren(MosaicOverview)) == 1
-    last = view.overview.tile_rect((159, 99))
+    last = view.overview.tile_rect((99, 159))
     assert last.width() > 0 and last.height() > 0
     assert view.overview.rect().contains(last.center().toPoint())
 
@@ -164,12 +166,15 @@ def test_overview_uses_logical_rows_and_columns_when_axes_are_swapped(
     view = MosaicProgressDialog(MosaicSequenceSpec(first, first, 20.0))
     qtbot.addWidget(view)
 
-    # Three physical columns come from controller Y and two rows come from X.
+    # Three stage columns come from controller Y and two stage rows from X; the
+    # viewer frame shows them as two columns of three rows.
     assert first.logical_tile_counts == (3, 2)
-    assert view.overview._traversal_number((2, 0)) == 3
-    assert view.overview._traversal_number((2, 1)) == 4
-    assert view.overview._key_for_number(6) == (0, 1)
-    assert view.overview.tile_rect((2, 1)).isValid()
+    assert (first.grid_columns, first.grid_rows) == (2, 3)
+    assert view.overview._traversal_number((0, 2)) == 1
+    assert view.overview._traversal_number((0, 0)) == 3
+    assert view.overview._traversal_number((1, 0)) == 4
+    assert view.overview._key_for_number(6) == (1, 2)
+    assert view.overview.tile_rect((1, 2)).isValid()
 
 
 def test_overview_paints_completed_and_current_shading(qtbot: QtBot) -> None:
@@ -180,8 +185,8 @@ def test_overview_paints_completed_and_current_shading(qtbot: QtBot) -> None:
     view.update_progress(progress(1, MosaicTilePhase.COMPLETE))
     view.update_progress(progress(2, MosaicTilePhase.ACQUIRING))
     image = view.overview.grab().toImage()
-    complete = QColor(image.pixel(view.overview.tile_rect((0, 0)).center().toPoint()))
-    current = QColor(image.pixel(view.overview.tile_rect((1, 0)).center().toPoint()))
+    complete = QColor(image.pixel(view.overview.tile_rect((0, 2)).center().toPoint()))
+    current = QColor(image.pixel(view.overview.tile_rect((0, 1)).center().toPoint()))
 
     assert complete.name() == COMPLETE_COLOR
     assert current.name() == CURRENT_COLOR
@@ -217,3 +222,38 @@ def test_timing_appears_after_two_completed_tiles_and_updates(qtbot: QtBot) -> N
     view.update_progress(progress(1, MosaicTilePhase.CURRENT, tiling_number=2))
     assert view.elapsed_label.isHidden()
     assert view.remaining_label.isHidden()
+
+
+def test_overview_draws_acquisition_order_bottom_left_up_then_right(
+    qtbot: QtBot,
+) -> None:
+    view = MosaicProgressDialog(sequence())
+    view.resize(900, 550)
+    qtbot.addWidget(view)
+    view.show()
+    overview = view.overview
+
+    # 3 stage columns x 2 stage rows draw as 2 columns x 3 rows, the stitching frame.
+    def center(number: int) -> tuple[float, float]:
+        point = overview.tile_rect(overview._key_for_number(number)).center()
+        return point.x(), point.y()
+
+    first, second, third, fourth, sixth = (center(n) for n in (1, 2, 3, 4, 6))
+    assert first[0] == second[0] == third[0] < fourth[0] == sixth[0]
+    assert first[1] > second[1] > third[1]
+    assert fourth[1] == third[1]
+    assert sixth[1] == first[1]
+
+    # Shading follows the snake: column 1 complete and tile 4 complete at the top.
+    for number in range(1, 5):
+        view.update_progress(progress(number, MosaicTilePhase.COMPLETE))
+    view.update_progress(progress(5, MosaicTilePhase.CURRENT))
+    image = overview.grab().toImage()
+
+    def color(number: int) -> str:
+        point = overview.tile_rect(overview._key_for_number(number)).center()
+        return QColor(image.pixel(point.toPoint())).name()
+
+    assert [color(n) for n in range(1, 5)] == [COMPLETE_COLOR] * 4
+    assert color(5) == CURRENT_COLOR
+    assert color(6) == PENDING_COLOR

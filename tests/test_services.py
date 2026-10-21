@@ -162,6 +162,15 @@ def test_tiling_starts_top_left_with_negative_controller_y_direction() -> None:
         (1.0, 0.0),
         (0.0, 0.0),
     ]
+    # Indices are viewer (x column, y row from top): bottom-left, up, then right.
+    assert [(tile.x_index, tile.y_index) for tile in tiles] == [
+        (0, 2),
+        (0, 1),
+        (0, 0),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+    ]
 
 
 def test_tiling_preserves_serpentine_order_when_controller_axes_are_swapped() -> None:
@@ -328,8 +337,11 @@ def test_sequence_skips_disabled_second_tiling_entirely() -> None:
     assert len(audited_tilings) == 1
     first_audit = audited_tilings[0]
     assert isinstance(first_audit, dict)
-    assert first_audit["logical_tiles_horizontal"] == 1
-    assert first_audit["logical_tiles_vertical"] == 2
+    # Viewer frame: two stage rows of one tile each are two columns of one row.
+    assert first_audit["logical_tiles_horizontal"] == 2
+    assert first_audit["logical_tiles_vertical"] == 1
+    assert first_audit["grid_type"] == "snake-by-columns"
+    assert first_audit["grid_order"] == "up-right"
     assert first_audit["orientation"] == {
         "right_axis": "x",
         "right_sign": 1,

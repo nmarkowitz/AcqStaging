@@ -55,7 +55,8 @@ class TileAcquisitionHandshake(Protocol):
 
 
 SLICING_LOCKOUT_MESSAGE = (
-    "Prepare for Slicing was run; press Prepare for Imaging before starting a mosaic"
+    "Prepare for Slicing was run; stage and rotation motion, homing, and mosaics are "
+    "disabled until Prepare for Imaging is pressed"
 )
 
 
@@ -81,7 +82,11 @@ class MotionService:
         self._mosaic_lock = threading.Lock()
         self._mosaic_deadline: float | None = None
         # Set when Prepare for Slicing begins moving; only a completed imaging preset clears it.
+        # While set, every motion command is refused except the running preset's own steps.
         self._slicing_lockout = False
+        # Thread whose preset steps may move during the lockout (the imaging preset, or the
+        # slicing preset that set it); other threads' jogs stay refused meanwhile.
+        self._preset_thread: int | None = None
 
     @property
     def mosaic_locked_for_slicing(self) -> bool:
@@ -91,6 +96,11 @@ class MotionService:
     def restore_slicing_lockout(self, locked: bool) -> None:
         """Carry the physical slicing state into a service built for a new profile."""
         self._slicing_lockout = locked
+
+    def _require_motion_allowed(self, action: str) -> None:
+        """Refuse motion after Prepare for Slicing until Prepare for Imaging completes."""
+        if self._slicing_lockout and self._preset_thread != threading.get_ident():
+            raise MotionSafetyError(f"{action} refused: {SLICING_LOCKOUT_MESSAGE}")
 
     @property
     def pose(self) -> Pose:
@@ -134,6 +144,7 @@ class MotionService:
                 self.disconnect(axis)
 
     def home(self, axis: AxisName) -> None:
+        self._require_motion_allowed(f"homing {axis.value}")
         # Homing travels in a straight line to the configured home position; check that path.
         self._require_safe(
             [(axis, self._zones().home_positions[axis])], f"homing {axis.value}"
@@ -146,6 +157,7 @@ class MotionService:
         on_progress: Callable[[AxisName], None] | None = None,
     ) -> list[AxisName]:
         """Home all components in required X, Y, Z, Rotation order."""
+        self._require_motion_allowed("Home All")
         # Preflight the complete set so homing never begins with a missing component.
         for axis in HOME_ORDER:
             if not self.config.components[axis].enabled:
@@ -172,6 +184,8 @@ class MotionService:
 
     def move_absolute(self, axis: AxisName, destination: float) -> None:
         """Move one homed axis to a controller-home destination."""
+        # Jogs, absolute moves, preset steps and mosaic steps all pass through here.
+        self._require_motion_allowed(f"{axis.value} move")
         adapter = self._axis(axis)
         limits = adapter.get_limits()
         # Simulations enforce their synthetic range while hardware delegates to its vendor.
@@ -218,6 +232,7 @@ class MotionService:
 
     def motion_test(self, axis: AxisName) -> tuple[float, float]:
         """Perform a configured small move and return to the observed start."""
+        self._require_motion_allowed(f"{axis.value} motion test")
         adapter = self._axis(axis)
         status = adapter.status()
         if not status.connected or not status.homed:
@@ -268,6 +283,11 @@ class MotionService:
         if not self._mosaic_lock.acquire(blocking=False):
             raise MotionSafetyError("another automated sequence is already running")
         try:
+            # After Prepare for Slicing only Prepare for Imaging may move the stages.
+            if preset is not StagePreset.IMAGING:
+                self._require_motion_allowed(
+                    f"Prepare for {preset.value.capitalize()}" if preset else "preset"
+                )
             # Preflight every participating axis before the first motion command.
             for axis, destination in moves:
                 if not self.config.components[axis].enabled:
@@ -289,6 +309,8 @@ class MotionService:
                 # Any slicing motion, even a partial one, invalidates the imaging layout.
                 self._slicing_lockout = True
             completed: list[AxisName] = []
+            # This preset's own steps pass the slicing lockout; other threads' moves do not.
+            self._preset_thread = threading.get_ident()
             try:
                 for axis, destination in moves:
                     if on_progress is not None:
@@ -304,6 +326,8 @@ class MotionService:
                     with suppress(Exception):
                         self.stop(axis)
                 raise
+            finally:
+                self._preset_thread = None
             if preset is StagePreset.IMAGING:
                 self._slicing_lockout = False
             return completed
@@ -372,14 +396,16 @@ class MotionService:
             for column in columns:
                 # Logical row and column preserve top-left serpentine order for every mounting.
                 x_mm, y_mm = spec.controller_position(column, row)
+                # Indices are recorded in the viewer frame shared with stitching.
+                x_index, y_index = spec.grid_index(len(tiles) + 1)
                 tiles.append(
                     MosaicTile(
                         x_mm,
                         y_mm,
                         spec.z_mm,
                         spec.rotation_deg,
-                        column,
-                        row,
+                        x_index,
+                        y_index,
                         tiling_index,
                     )
                 )
@@ -832,8 +858,11 @@ class MotionService:
                 "step_y_mm": tiling.step_y_mm,
                 "tiles_x": tiling.tiles_x,
                 "tiles_y": tiling.tiles_y,
-                "logical_tiles_horizontal": tiling.tiles_horizontal,
-                "logical_tiles_vertical": tiling.tiles_vertical,
+                # Viewer frame: horizontal = grid_size_x, vertical = grid_size_y.
+                "logical_tiles_horizontal": tiling.grid_columns,
+                "logical_tiles_vertical": tiling.grid_rows,
+                "grid_type": "snake-by-columns",
+                "grid_order": "up-right",
                 "orientation": {
                     "right_axis": tiling.orientation.right_axis.value,
                     "right_sign": tiling.orientation.right_sign,

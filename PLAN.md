@@ -294,6 +294,14 @@ Hardware-marked tests are never run without an explicit user request.
 - [x] Fail closed on unknown positions and on a missing or invalid file.
 - [ ] Replace the placeholder envelope with measured laboratory values.
 
+### Phase 26 — Acquisition-frame progress display
+
+- [x] Draw the progress overview as stitching sees the data: tile 1 bottom-left,
+  up each column, then right (one drawn column per stage row). Display only;
+  planned motion order, resume numbering, and audit records are unchanged.
+- [x] Setup summaries report the same displayed columns x rows and label the
+  start position "first tile".
+
 ## Current session
 
 - Added Prepare for Imaging / Prepare for Slicing. Preset tests pass (25). With

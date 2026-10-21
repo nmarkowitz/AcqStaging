@@ -35,7 +35,13 @@ RESUMED_COLOR = "#6f8faf"
 
 
 class MosaicOverview(QWidget):
-    """Paint one complete XY tiling as a fitted shaded rectangle."""
+    """Paint one complete XY tiling as a fitted shaded rectangle.
+
+    The drawing uses the acquisition frame that stitching (linc-convert/opticstream)
+    uses: tile 1 sits bottom-left and traversal runs up each column, then right
+    (snake-by-columns, up-right). Keys passed to ``tile_color`` and ``tile_rect`` are
+    viewer (x column, y row from top), as in ``MosaicTilingSpec.grid_index``.
+    """
 
     MARGIN = 8.0
 
@@ -79,7 +85,7 @@ class MosaicOverview(QWidget):
         self.update()
 
     def tile_color(self, key: tuple[int, int]) -> str:
-        """Return the semantic shading for one logical XY tile."""
+        """Return the semantic shading for one viewer (x, y) tile."""
         number = self._traversal_number(key)
         if number < self.start_tile:
             return RESUMED_COLOR
@@ -90,23 +96,25 @@ class MosaicOverview(QWidget):
         return PENDING_COLOR
 
     def tile_rect(self, key: tuple[int, int]) -> QRectF:
-        """Return the fitted on-screen rectangle for one logical XY tile."""
-        spec = self._require_spec()
+        """Return the fitted on-screen rectangle for one viewer (x, y) tile."""
         x_index, y_index = key
-        if not (
-            0 <= x_index < spec.tiles_horizontal
-            and 0 <= y_index < spec.tiles_vertical
-        ):
+        columns, rows = self._display_counts()
+        if not (0 <= x_index < columns and 0 <= y_index < rows):
             raise IndexError("mosaic tile index is outside the overview")
         plane = self._plane_rect()
-        cell_width = plane.width() / spec.tiles_horizontal
-        cell_height = plane.height() / spec.tiles_vertical
+        cell_width = plane.width() / columns
+        cell_height = plane.height() / rows
         return QRectF(
             plane.left() + x_index * cell_width,
             plane.top() + y_index * cell_height,
             cell_width,
             cell_height,
         )
+
+    def _display_counts(self) -> tuple[int, int]:
+        """Return drawn (columns, rows) in the viewer frame."""
+        spec = self._require_spec()
+        return spec.grid_columns, spec.grid_rows
 
     def paintEvent(self, event: QPaintEvent | None) -> None:
         """Render pending, resumed, completed, and active areas without tile widgets."""
@@ -141,19 +149,19 @@ class MosaicOverview(QWidget):
 
     def _plane_rect(self) -> QRectF:
         """Fit the whole XY grid while preserving square tile cells."""
-        spec = self._require_spec()
+        columns, rows = self._display_counts()
         bounds = QRectF(self.rect()).adjusted(
             self.MARGIN, self.MARGIN, -self.MARGIN, -self.MARGIN
         )
         cell_size = max(
             min(
-                bounds.width() / spec.tiles_horizontal,
-                bounds.height() / spec.tiles_vertical,
+                bounds.width() / columns,
+                bounds.height() / rows,
             ),
             0.000001,
         )
-        width = cell_size * spec.tiles_horizontal
-        height = cell_size * spec.tiles_vertical
+        width = cell_size * columns
+        height = cell_size * rows
         return QRectF(
             bounds.left() + (bounds.width() - width) / 2.0,
             bounds.top() + (bounds.height() - height) / 2.0,
@@ -162,109 +170,94 @@ class MosaicOverview(QWidget):
         )
 
     def _paint_range(self, painter: QPainter, first: int, last: int, color: str) -> None:
-        """Shade a serpentine traversal range with two partial and one full-row fill."""
+        """Shade a serpentine traversal range with two partial and one full-column fill."""
         spec = self._require_spec()
         if first > last or last < 1 or first > spec.total_tiles:
             return
+        per_column = spec.grid_rows
         first = max(first, 1) - 1
         last = min(last, spec.total_tiles) - 1
-        first_row, first_offset = divmod(first, spec.tiles_horizontal)
-        last_row, last_offset = divmod(last, spec.tiles_horizontal)
+        first_column, first_offset = divmod(first, per_column)
+        last_column, last_offset = divmod(last, per_column)
         plane = self._plane_rect()
-        self._fill_row(
+        self._fill_column(
             painter,
             plane,
-            first_row,
+            first_column,
             first_offset,
-            spec.tiles_horizontal - 1 if first_row < last_row else last_offset,
+            per_column - 1 if first_column < last_column else last_offset,
             color,
         )
-        if last_row - first_row > 1:
-            cell_height = plane.height() / spec.tiles_vertical
+        if last_column - first_column > 1:
+            cell_width = plane.width() / self._display_counts()[0]
             painter.fillRect(
                 QRectF(
-                    plane.left(),
-                    plane.top() + (first_row + 1) * cell_height,
-                    plane.width(),
-                    (last_row - first_row - 1) * cell_height,
+                    plane.left() + (first_column + 1) * cell_width,
+                    plane.top(),
+                    (last_column - first_column - 1) * cell_width,
+                    plane.height(),
                 ),
                 QColor(color),
             )
-        if last_row > first_row:
-            self._fill_row(painter, plane, last_row, 0, last_offset, color)
+        if last_column > first_column:
+            self._fill_column(painter, plane, last_column, 0, last_offset, color)
 
-    def _fill_row(
+    def _fill_column(
         self,
         painter: QPainter,
         plane: QRectF,
-        row: int,
+        column: int,
         first_offset: int,
         last_offset: int,
         color: str,
     ) -> None:
-        """Shade one contiguous traversal segment, mirroring odd serpentine rows."""
-        spec = self._require_spec()
-        if row % 2:
-            first_x = spec.tiles_horizontal - 1 - last_offset
-            last_x = spec.tiles_horizontal - 1 - first_offset
+        """Shade one contiguous traversal segment; even columns run up, odd ones down."""
+        columns, rows = self._display_counts()
+        # Offsets count along the traversal; convert them to heights above the bottom.
+        if column % 2:
+            low = rows - 1 - last_offset
+            high = rows - 1 - first_offset
         else:
-            first_x = first_offset
-            last_x = last_offset
-        cell_width = plane.width() / spec.tiles_horizontal
-        cell_height = plane.height() / spec.tiles_vertical
+            low = first_offset
+            high = last_offset
+        cell_width = plane.width() / columns
+        cell_height = plane.height() / rows
         painter.fillRect(
             QRectF(
-                plane.left() + first_x * cell_width,
-                plane.top() + row * cell_height,
-                (last_x - first_x + 1) * cell_width,
-                cell_height,
+                plane.left() + column * cell_width,
+                plane.top() + (rows - 1 - high) * cell_height,
+                cell_width,
+                (high - low + 1) * cell_height,
             ),
             QColor(color),
         )
 
     def _paint_grid(self, painter: QPainter, plane: QRectF) -> None:
         """Draw individual boundaries only while cells remain visually useful."""
-        spec = self._require_spec()
-        cell_width = plane.width() / spec.tiles_horizontal
-        cell_height = plane.height() / spec.tiles_vertical
+        columns, rows = self._display_counts()
+        cell_width = plane.width() / columns
+        cell_height = plane.height() / rows
         painter.setPen(QPen(QColor("#666666"), 0.5))
         painter.drawRect(plane)
-        if (
-            cell_width < 3.0
-            or cell_height < 3.0
-            or spec.tiles_horizontal + spec.tiles_vertical > 1000
-        ):
+        if cell_width < 3.0 or cell_height < 3.0 or columns + rows > 1000:
             return
-        for x_index in range(1, spec.tiles_horizontal):
+        for x_index in range(1, columns):
             x = plane.left() + x_index * cell_width
             painter.drawLine(int(x), int(plane.top()), int(x), int(plane.bottom()))
-        for y_index in range(1, spec.tiles_vertical):
+        for y_index in range(1, rows):
             y = plane.top() + y_index * cell_height
             painter.drawLine(int(plane.left()), int(y), int(plane.right()), int(y))
 
     def _traversal_number(self, key: tuple[int, int]) -> int:
-        """Convert an XY index into its one-based serpentine traversal number."""
-        spec = self._require_spec()
-        x_index, y_index = key
-        x_order = (
-            x_index
-            if y_index % 2 == 0
-            else spec.tiles_horizontal - 1 - x_index
-        )
-        return y_index * spec.tiles_horizontal + x_order + 1
+        """Convert a viewer (x, y) index into its one-based traversal number."""
+        return self._require_spec().grid_number(*key)
 
     def _key_for_number(self, number: int) -> tuple[int, int]:
-        """Convert a one-based serpentine number back into an XY index."""
-        spec = self._require_spec()
-        if number < 1 or number > spec.total_tiles:
-            raise IndexError("mosaic traversal number is outside the overview")
-        y_index, x_order = divmod(number - 1, spec.tiles_horizontal)
-        x_index = (
-            x_order
-            if y_index % 2 == 0
-            else spec.tiles_horizontal - 1 - x_order
-        )
-        return x_index, y_index
+        """Convert a one-based traversal number back into a viewer (x, y) index."""
+        try:
+            return self._require_spec().grid_index(number)
+        except IndexError:
+            raise IndexError("mosaic traversal number is outside the overview") from None
 
     def _require_spec(self) -> MosaicTilingSpec:
         """Return active geometry or fail invalid inspection calls."""

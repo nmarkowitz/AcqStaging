@@ -125,7 +125,11 @@ class DiagnosticResult:
 
 @dataclass(frozen=True, slots=True)
 class MosaicTile:
-    """One controller-home destination in a two-tiling mosaic sequence."""
+    """One controller-home destination in a two-tiling mosaic sequence.
+
+    ``x_index``/``y_index`` are the tile's 0-based column (from the left) and row (from
+    the top) in the viewer frame described on ``MosaicTilingSpec.grid_columns``.
+    """
 
     x_mm: float
     y_mm: float
@@ -289,6 +293,36 @@ class MosaicTilingSpec:
     def tiles_vertical(self) -> int:
         """Return the number of logical rows from physical top to bottom."""
         return self.logical_tile_counts[1]
+
+    # Viewer frame, shared with linc-convert/opticstream stitching: tile 1 is bottom-left
+    # and tiles run up each column, then right (snake-by-columns, up-right). x is the
+    # column (horizontal, opticstream grid_size_x) and y the row counted from the top
+    # (vertical, grid_size_y). Each logical row of stage travel is one viewer column.
+    @property
+    def grid_columns(self) -> int:
+        """Return viewer columns (horizontal count, opticstream grid_size_x)."""
+        return self.tiles_vertical
+
+    @property
+    def grid_rows(self) -> int:
+        """Return viewer rows (vertical count, opticstream grid_size_y)."""
+        return self.tiles_horizontal
+
+    def grid_index(self, number: int) -> tuple[int, int]:
+        """Return the 0-based viewer (x column, y row from top) of a one-based tile."""
+        if number < 1 or number > self.total_tiles:
+            raise IndexError("mosaic traversal number is outside the resolved grid")
+        column, offset = divmod(number - 1, self.grid_rows)
+        from_bottom = offset if column % 2 == 0 else self.grid_rows - 1 - offset
+        return column, self.grid_rows - 1 - from_bottom
+
+    def grid_number(self, x_index: int, y_index: int) -> int:
+        """Return the one-based traversal number of a 0-based viewer (x, y) tile."""
+        if not (0 <= x_index < self.grid_columns and 0 <= y_index < self.grid_rows):
+            raise IndexError("mosaic tile index is outside the resolved grid")
+        from_bottom = self.grid_rows - 1 - y_index
+        offset = from_bottom if x_index % 2 == 0 else self.grid_rows - 1 - from_bottom
+        return x_index * self.grid_rows + offset + 1
 
     @property
     def extents_mm(self) -> tuple[float, float]:

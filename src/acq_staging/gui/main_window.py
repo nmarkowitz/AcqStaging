@@ -307,11 +307,23 @@ class MainWindow(QMainWindow):
         self.digital_service.disconnect_all()
         self.service.disconnect_all()
 
+    def _refuse_if_slicing_locked(self) -> bool:
+        """Show the lockout error and return True while Prepare for Slicing blocks motion."""
+        # The service enforces this too; checking here skips confirmation dialogs.
+        if self.service.mosaic_locked_for_slicing:
+            self._show_error(SLICING_LOCKOUT_MESSAGE)
+            return True
+        return False
+
     def request_home(self, axis: AxisName) -> None:
+        if self._refuse_if_slicing_locked():
+            return
         if self._confirm("Confirm homing", f"Home {axis.value.upper()} now?"):
             self._run(f"Home {axis.value}", lambda: self.service.home(axis))
 
     def request_home_all(self) -> None:
+        if self._refuse_if_slicing_locked():
+            return
         if self._confirm(
             "Confirm Home All",
             "Home in sequence X → Y → Z → Rotation?",
@@ -338,6 +350,9 @@ class MainWindow(QMainWindow):
 
     def request_stage_preset(self, preset: StagePreset) -> None:
         """Confirm and run the ordered moves for one preset from the preset file."""
+        # After Prepare for Slicing, only Prepare for Imaging may move the stages.
+        if preset is not StagePreset.IMAGING and self._refuse_if_slicing_locked():
+            return
         # Reload on every request so edits to the file apply without restarting.
         try:
             moves = load_stage_presets(self.stage_presets_path).moves(preset)
@@ -377,6 +392,8 @@ class MainWindow(QMainWindow):
         self.thread_pool.start(worker)
 
     def request_absolute_move(self, axis: AxisName, destination: float) -> None:
+        if self._refuse_if_slicing_locked():
+            return
         # Large-move confirmation uses the observed current position, not the target field.
         status = self.service.component_status(axis)
         current = status.position
@@ -394,6 +411,8 @@ class MainWindow(QMainWindow):
         )
 
     def request_relative_move(self, axis: AxisName, displacement: float) -> None:
+        if self._refuse_if_slicing_locked():
+            return
         if self._is_large_move(axis, displacement) and not self._confirm(
             "Confirm large move",
             f"Move {axis.value.upper()} by {displacement:.4f}?",
@@ -405,6 +424,8 @@ class MainWindow(QMainWindow):
         )
 
     def request_motion_test(self, axis: AxisName) -> None:
+        if self._refuse_if_slicing_locked():
+            return
         distance = self.config.components[axis].motion.test_distance
         if self._confirm(
             "Confirm motion test",
@@ -413,9 +434,7 @@ class MainWindow(QMainWindow):
             self._run(f"Motion test {axis.value}", lambda: self.service.motion_test(axis))
 
     def request_mosaic(self) -> None:
-        # The service enforces this too; checking here avoids opening setup needlessly.
-        if self.service.mosaic_locked_for_slicing:
-            self._show_error(SLICING_LOCKOUT_MESSAGE)
+        if self._refuse_if_slicing_locked():
             return
         # Read every required axis status in a worker before opening run setup.
         self._run(
