@@ -294,6 +294,18 @@ Hardware-marked tests are never run without an explicit user request.
 - [x] Fail closed on unknown positions and on a missing or invalid file.
 - [ ] Replace the placeholder envelope with measured laboratory values.
 
+### Phase 27 — One-turn rotation angles
+
+- [x] 360° is 0° and 355° is -5° everywhere: angles wrap into [-180°, 180°)
+  (`models.wrap_deg`), through `WrappedRotationAxis` for positions, status,
+  absolute moves, and jogs, and in safety zones, presets, and mosaic specs.
+- [x] Rotation paths never cross ±180°; jogs that would are refused. Turns use
+  Kinesis `MoveTo` (which honours the velocity parameters; `MoveRelative` turned
+  far faster than configured) in segments under 170°, relying on the HDR50's
+  observed shortest-way behaviour, and the reached angle is checked per segment.
+- [ ] Confirm on the lab PC that rotation turns at the configured speed and that
+  a turn of more than 180° goes the intended way.
+
 ### Phase 26 — Viewer frame shared with stitching
 
 - [x] One viewer frame (`MosaicTilingSpec.grid_columns/grid_rows/grid_index`),

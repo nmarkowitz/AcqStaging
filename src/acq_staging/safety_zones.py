@@ -9,6 +9,10 @@ millimetres and degrees, where a smaller Z is the safer direction:
   from the ``z_limit_by_rotation`` lookup table, which is the only upper Z bound there;
 - any rotation move requires Z <= ``z_safe_rotation_mm`` for its whole duration.
 
+Rotation angles are one turn (360 deg is 0 deg): every angle is wrapped into [-180, 180)
+before it is checked, and a rotation path is the wrapped difference, which never crosses
++/-180 deg (the path ``WrappedRotationAxis`` commands).
+
 Every motion command moves one axis in a straight line, so a move is checked exactly by
 evaluating its endpoints plus the breakpoints of the rules along the moving axis.
 """
@@ -21,7 +25,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from acq_staging.errors import ConfigurationError
-from acq_staging.models import HOME_ORDER, AxisName
+from acq_staging.models import HOME_ORDER, AxisName, wrap_deg
 
 SAFETY_ZONES_SCHEMA_VERSION = 1
 # User-defined linear ranges must stay inside the physical 0-300 mm travel of the stages.
@@ -99,6 +103,17 @@ class SafetyZoneConfig:
             raise ConfigurationError("low_y_zone.z_below_mm: requires z1 < z2 <= 300")
         if self.rotation_tolerance_deg < 0:
             raise ConfigurationError("low_y_zone.rotation_tolerance_deg: must not be negative")
+        # Angles are wrapped into [-180, 180), so the range and table use that span too.
+        angle_values = (
+            *self.rotation_range_deg,
+            *(point.rotation_deg for point in self.z_limit_by_rotation),
+            self.home_positions.get(AxisName.ROTATION, 0.0),
+        )
+        if any(not -180.0 <= value <= 180.0 for value in angle_values):
+            raise ConfigurationError(
+                "rotation angles must lie within [-180, 180] deg (360 deg is 0 deg, "
+                "355 deg is -5 deg); use [-180, 180] for a full turn"
+            )
         if not self.rotation_range_deg[0] <= 0.0 <= self.rotation_range_deg[1]:
             raise ConfigurationError("rotation_range_deg: must include 0 for the low-Y arm")
         points = self.z_limit_by_rotation
@@ -121,6 +136,7 @@ class SafetyZoneConfig:
 
     def max_z(self, rotation_deg: float) -> float:
         """Return the highest safe Z at one rotation by linear table interpolation."""
+        rotation_deg = self._angle_in_table(rotation_deg)
         points = self.z_limit_by_rotation
         if not points[0].rotation_deg <= rotation_deg <= points[-1].rotation_deg:
             raise ConfigurationError(
@@ -137,6 +153,7 @@ class SafetyZoneConfig:
     def pose_violations(self, pose: PoseMap) -> list[str]:
         """Return readable reasons the pose is unsafe; empty when it is allowed."""
         x, y, z, theta = (pose[axis] for axis in HOME_ORDER)
+        theta = self._angle_in_table(theta)
         reasons = [
             f"{name}={value:g} is outside [{low:g}, {high:g}]"
             for name, value, (low, high) in (
@@ -156,7 +173,13 @@ class SafetyZoneConfig:
         return reasons
 
     def move_violations(self, start: PoseMap, axis: AxisName, destination: float) -> list[str]:
-        """Return reasons a single-axis straight move from ``start`` is unsafe."""
+        """Return reasons a single-axis straight move from ``start`` is unsafe.
+
+        A rotation is checked along the wrapped path, which never crosses +/-180 deg.
+        """
+        start = {**start, AxisName.ROTATION: wrap_deg(start[AxisName.ROTATION])}
+        if axis is AxisName.ROTATION:
+            destination = wrap_deg(destination)
         end = {**start, axis: destination}
         reasons = self.pose_violations(start) + self.pose_violations(end)
         low, high = sorted((start[axis], destination))
@@ -201,8 +224,15 @@ class SafetyZoneConfig:
                     f"{step} ({axis.value} {pose[axis]:g} -> {destination:g}) leaves the "
                     f"safe zone: {'; '.join(reasons)}"
                 )
-            pose[axis] = destination
+            pose[axis] = wrap_deg(destination) if axis is AxisName.ROTATION else destination
         return None
+
+    def _angle_in_table(self, angle: float) -> float:
+        """Wrap an angle, keeping +180 when the configuration itself uses +180."""
+        wrapped = wrap_deg(angle)
+        if wrapped == -180.0 and self.rotation_range_deg[0] > -180.0:
+            return 180.0
+        return wrapped
 
     def _low_y_violations(self, z: float, theta: float) -> list[str]:
         reasons = []
@@ -210,7 +240,7 @@ class SafetyZoneConfig:
             reasons.append(
                 f"Y < {self.low_y_below_mm:g} requires Z < {self.low_y_z_below_mm:g} (Z={z:g})"
             )
-        if abs(theta) > self.rotation_tolerance_deg:
+        if abs(wrap_deg(theta)) > self.rotation_tolerance_deg:
             reasons.append(
                 f"Y < {self.low_y_below_mm:g} requires rotation 0 (rotation={theta:g})"
             )

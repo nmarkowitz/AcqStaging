@@ -31,6 +31,10 @@ class LimitsConfig:
         return self.maximum - self.minimum
 
 
+# Rotation targets may be entered in any representation within one turn either way.
+ANY_ANGLE_LIMITS = LimitsConfig(-360.0, 360.0)
+
+
 class AxisName(StrEnum):
     """Logical motion components in required home order."""
 
@@ -41,6 +45,25 @@ class AxisName(StrEnum):
 
 
 HOME_ORDER = (AxisName.X, AxisName.Y, AxisName.Z, AxisName.ROTATION)
+
+
+# Rotation angles are one turn: 360 deg is 0 deg and 355 deg is -5 deg. The application
+# works in wrapped angles in [-180, 180), and rotation paths never cross +/-180 deg.
+def wrap_deg(angle: float) -> float:
+    """Return the equivalent angle in [-180, 180)."""
+    wrapped = (angle + 180.0) % 360.0 - 180.0
+    # Floating-point remainders can land exactly on +180; keep the half-open interval.
+    return -180.0 if wrapped >= 180.0 else wrapped
+
+
+def rotation_path_deg(start: float, destination: float) -> float:
+    """Return the signed turn from ``start`` to ``destination`` that avoids +/-180 deg."""
+    return wrap_deg(destination) - wrap_deg(start)
+
+
+def angle_distance_deg(first: float, second: float) -> float:
+    """Return the smallest absolute difference between two angles."""
+    return abs(wrap_deg(first - second))
 
 
 class AdapterType(StrEnum):
@@ -186,6 +209,8 @@ class MosaicTilingSpec:
         coordinates = (*self.beginning, *self.ending, self.z_mm, self.rotation_deg)
         if any(not isfinite(value) for value in coordinates):
             raise ValueError("mosaic positions must be finite")
+        # Store the wrapped angle so 360 deg plans, logs, and compares as 0 deg.
+        object.__setattr__(self, "rotation_deg", wrap_deg(self.rotation_deg))
         if any(not isfinite(step) or step <= 0 for step in self.steps):
             raise ValueError("mosaic X and Y step sizes must be finite and positive")
         if self.tiles_x <= 0 or self.tiles_y <= 0:
@@ -395,7 +420,7 @@ class MosaicSequenceSpec:
 
     def __post_init__(self) -> None:
         # The first acquisition orientation is a locked part of the run contract.
-        if not isclose(self.tiling_one.rotation_deg, 0.0, abs_tol=1e-9):
+        if angle_distance_deg(self.tiling_one.rotation_deg, 0.0) > 1e-9:
             raise ValueError("tiling 1 rotation must be 0 degrees")
         if not isfinite(self.safe_transition_z_mm):
             raise ValueError("safe transition Z must be finite")

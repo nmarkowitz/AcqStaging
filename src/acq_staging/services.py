@@ -29,6 +29,8 @@ from acq_staging.models import (
     MosaicTilingSpec,
     Pose,
     StagePreset,
+    angle_distance_deg,
+    wrap_deg,
 )
 from acq_staging.safety_zones import SafetyZoneConfig
 
@@ -191,6 +193,9 @@ class MotionService:
         # Simulations enforce their synthetic range while hardware delegates to its vendor.
         if limits is not None and not limits.contains(destination):
             raise MotionSafetyError(f"{axis.value}: destination outside simulation limits")
+        if axis is AxisName.ROTATION:
+            # 360 deg is 0 deg; the wrapped target is turned to without crossing +/-180 deg.
+            destination = wrap_deg(destination)
         # Every commanded move (jog, preset step, mosaic step) passes the safe-zone check.
         self._require_safe([(axis, destination)], f"{axis.value} move")
         adapter.move_absolute(destination)
@@ -198,6 +203,12 @@ class MotionService:
 
     def move_relative(self, axis: AxisName, displacement: float) -> None:
         current = self._axis(axis).get_position()
+        # A rotation jog turns exactly as requested, so it must not cross +/-180 deg.
+        if axis is AxisName.ROTATION and not -180.0 <= current + displacement < 180.0:
+            raise MotionSafetyError(
+                f"rotation: jogging {displacement:g} deg from {current:g} deg would cross "
+                "+/-180 deg; rotation moves stay within [-180, 180)"
+            )
         self.move_absolute(axis, current + displacement)
 
     def stop(self, axis: AxisName) -> None:
@@ -251,6 +262,8 @@ class MotionService:
                 value
                 for value in candidates
                 if (limits is None or limits.contains(value))
+                # A rotation test turns directly, so it must not cross +/-180 deg.
+                and (axis is not AxisName.ROTATION or -180.0 <= value < 180.0)
                 and not zones.move_violations(pose, axis, value)
             ),
             None,
@@ -263,12 +276,16 @@ class MotionService:
         # Always request return-to-start even if destination verification fails.
         try:
             adapter.move_absolute(target)
-            if abs(adapter.get_position() - target) > config.motion.position_tolerance:
+            if self._position_error(axis, adapter.get_position(), target) > (
+                config.motion.position_tolerance
+            ):
                 raise AdapterError(f"{axis.value}: test destination was not reached")
         finally:
             adapter.move_absolute(start)
             self.refresh_position(axis)
-        if abs(adapter.get_position() - start) > config.motion.position_tolerance:
+        if self._position_error(axis, adapter.get_position(), start) > (
+            config.motion.position_tolerance
+        ):
             raise AdapterError(f"{axis.value}: failed to return to test start")
         return start, target
 
@@ -318,7 +335,8 @@ class MotionService:
                     self.move_absolute(axis, destination)
                     # A stopped or short move ends the sequence instead of continuing blindly.
                     tolerance = self.config.components[axis].motion.position_tolerance
-                    if abs(self.refresh_position(axis) - destination) > tolerance:
+                    reached = self.refresh_position(axis)
+                    if self._position_error(axis, reached, destination) > tolerance:
                         raise AdapterError(f"{axis.value}: preset destination was not reached")
                     completed.append(axis)
             except Exception:
@@ -493,7 +511,7 @@ class MotionService:
             for axis, destination in ready_moves:
                 if axis is AxisName.ROTATION:
                     rotation = destination
-            if abs(rotation - tiling.rotation_deg) > tolerance:
+            if angle_distance_deg(rotation, tiling.rotation_deg) > tolerance:
                 moves.append((AxisName.Z, spec.safe_transition_z_mm))
                 if tiling_index > 0:
                     previous = spec.tilings[tiling_index - 1]
@@ -654,7 +672,7 @@ class MotionService:
             on_event("TRANSITION_START", {"tiling": tiling_number})
         rotation = self._axis(AxisName.ROTATION).get_position()
         tolerance = self.config.components[AxisName.ROTATION].motion.position_tolerance
-        if abs(rotation - tiling.rotation_deg) > tolerance:
+        if angle_distance_deg(rotation, tiling.rotation_deg) > tolerance:
             # Rotation is allowed only after Z reaches the explicitly reviewed safe height.
             self._move_sequence_axis(
                 AxisName.Z, safe_z_mm, tiling_number, None, "safe_rotation_z", on_event
@@ -811,7 +829,7 @@ class MotionService:
             "units": units,
         }
         tolerance = self.config.components[axis].motion.position_tolerance
-        if abs(current - destination) <= tolerance:
+        if self._position_error(axis, current, destination) <= tolerance:
             if on_event is not None:
                 on_event("POSITION_REUSED", {**details, "absolute_position": current})
             return
@@ -979,6 +997,13 @@ class MotionService:
             return self.axes[axis]
         except KeyError as exc:
             raise AdapterError(f"{axis.value}: no adapter configured") from exc
+
+    @staticmethod
+    def _position_error(axis: AxisName, actual: float, expected: float) -> float:
+        """Distance between positions; rotation compares angles (360 deg is 0 deg)."""
+        if axis is AxisName.ROTATION:
+            return angle_distance_deg(actual, expected)
+        return abs(actual - expected)
 
     def _zones(self) -> SafetyZoneConfig:
         """Return the loaded envelope; without one, every motion command is refused."""

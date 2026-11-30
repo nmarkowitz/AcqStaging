@@ -156,9 +156,10 @@ def test_physical_mosaic_editors_have_no_application_travel_bounds(
 
     # Values beyond the former synthetic GUI range remain editable for vendor review.
     dialog.fields[0]["stop_x"].setValue(2_000_000.0)
-    dialog.fields[1]["rotation"].setValue(720.0)
+    dialog.fields[1]["rotation"].setValue(355.0)
     spec = dialog.build_spec()
 
     assert dialog.fields[0]["stop_x"].value() == 2_000_000.0
     assert spec.tiling_one.end_x_mm >= 2_000_000.0
-    assert spec.tiling_two.rotation_deg == 720.0
+    # 355 deg is the same angle as -5 deg.
+    assert spec.tiling_two.rotation_deg == -5.0

@@ -52,6 +52,7 @@ from acq_staging.models import (
     MosaicTile,
     Pose,
     StagePreset,
+    rotation_path_deg,
 )
 from acq_staging.mosaic_logging import MosaicAuditLogger
 from acq_staging.mosaic_settings import (
@@ -400,7 +401,13 @@ class MainWindow(QMainWindow):
         if current is None:
             self._show_error(f"{axis.value}: position is not known")
             return
-        if self._is_large_move(axis, destination - current) and not self._confirm(
+        # Rotation turns along the wrapped path (360 deg is 0 deg).
+        displacement = (
+            rotation_path_deg(current, destination)
+            if axis is AxisName.ROTATION
+            else destination - current
+        )
+        if self._is_large_move(axis, displacement) and not self._confirm(
             "Confirm large move",
             f"Move {axis.value.upper()} from {current:.4f} to {destination:.4f}?",
         ):

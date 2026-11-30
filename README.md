@@ -453,6 +453,22 @@ A pose `[x, y, z, theta]` is allowed only when all of these hold:
 
 Together these make an L-shaped safe region in Y-Z.
 
+Rotation angles are one turn: 360° is 0° and 355° is -5°. The application
+shows, logs, and checks every angle wrapped into [-180°, 180°), and accepts any
+entry within one turn either way (jog/absolute fields, presets, mosaic
+rotations, `safety_zones.json`). Angles in `safety_zones.json`
+(`rotation_range_deg`, `z_limit_by_rotation`, the rotation home) must lie within
+[-180, 180]; use `[-180, 180]` for a full turn. An absolute rotation turns along
+the wrapped difference, so it never crosses ±180° (from 170° to 190° it turns
+-340° through 0°, never through 180°). A jog that would cross ±180° is refused.
+Turns use Kinesis `MoveTo`, which follows the profile's rotation velocity and
+acceleration. The HDR50 controller reports [0°, 360°) and takes the shortest
+way to a target, so every turn is sent as segments shorter than 170° (a -340°
+turn is two -170° moves); each segment therefore turns the intended way, and
+the reached angle is verified after each one. Keep the HDR50's Kinesis rotation
+setting on the shortest ("Quickest") direction; a forwards-only or
+reverse-only setting would turn some segments the long way.
+
 Every motion command moves one axis in a straight line. The whole line is
 checked, not just its end: a Y move that crosses y2, or a rotation that passes
 a lower table row, is refused even if both ends are safe. The checks run in

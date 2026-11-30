@@ -10,6 +10,7 @@ from acq_staging.adapters.digital import (
 )
 from acq_staging.adapters.simulated import SimulatedMotionAxis
 from acq_staging.adapters.thorlabs import ThorlabsBSC101Stage
+from acq_staging.adapters.wrapped_rotation import WrappedRotationAxis
 from acq_staging.adapters.zaber import ZaberConnectionManager, ZaberLinearStage
 from acq_staging.configuration import AppConfig, DummyAcquirerConfig
 from acq_staging.errors import ConfigurationError
@@ -33,6 +34,15 @@ def build_simulation_axes(config: AppConfig) -> dict[AxisName, MotionAxis]:
                 f"{axis.value}: real adapter construction requires explicit hardware mode"
             )
         axes[axis] = SimulatedMotionAxis(axis, component)
+    return _wrap_rotation(config, axes)
+
+
+def _wrap_rotation(
+    config: AppConfig, axes: dict[AxisName, MotionAxis]
+) -> dict[AxisName, MotionAxis]:
+    """Present the rotation stage in wrapped degrees (360 deg is 0 deg)."""
+    tolerance = config.components[AxisName.ROTATION].motion.position_tolerance
+    axes[AxisName.ROTATION] = WrappedRotationAxis(axes[AxisName.ROTATION], tolerance)
     return axes
 
 
@@ -70,7 +80,7 @@ def build_axes(
                         f"{axis.value}: real adapter requires explicit hardware mode"
                     )
                 axes[axis] = ThorlabsBSC101Stage(component)
-    return axes, manager
+    return _wrap_rotation(config, axes), manager
 
 
 def build_digital_devices(

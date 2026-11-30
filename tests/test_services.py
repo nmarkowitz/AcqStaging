@@ -5,6 +5,7 @@ import pytest
 from zone_helpers import DEFAULT_ZONES_DICT, permissive_zones
 
 from acq_staging.adapters.simulated import SimulatedMotionAxis
+from acq_staging.adapters.wrapped_rotation import WrappedRotationAxis
 from acq_staging.configuration import (
     AppConfig,
     MosaicConfig,
@@ -507,7 +508,8 @@ def test_pause_blocks_next_tile_until_continue() -> None:
 def test_cancel_mosaic_requests_stop_from_rotation_too() -> None:
     service = ready_service()
     rotation = service.axes[AxisName.ROTATION]
-    assert isinstance(rotation, SimulatedMotionAxis)
+    assert isinstance(rotation, WrappedRotationAxis)
+    assert isinstance(rotation.inner, SimulatedMotionAxis)
 
     service.cancel_mosaic()
 

@@ -140,18 +140,28 @@ def test_window_has_four_independent_panels(qtbot: QtBot) -> None:
 
 
 def test_physical_axis_panel_has_no_application_travel_bounds(qtbot: QtBot) -> None:
-    config = default_simulation_config().components[AxisName.ROTATION]
+    config = default_simulation_config().components[AxisName.Z]
     component = replace(
         config,
-        adapter=AdapterType.THORLABS_BSC101,
+        adapter=AdapterType.ZABER_ASCII,
         limits=None,
     )
-    panel = AxisPanel(AxisName.ROTATION, component)
+    panel = AxisPanel(AxisName.Z, component)
     qtbot.addWidget(panel)
 
     assert isinf(panel.target.minimum()) and panel.target.minimum() < 0
     assert isinf(panel.target.maximum()) and panel.target.maximum() > 0
     assert isinf(panel.increment.maximum())
+
+
+def test_rotation_panel_accepts_one_turn_either_way(qtbot: QtBot) -> None:
+    config = default_simulation_config().components[AxisName.ROTATION]
+    component = replace(config, adapter=AdapterType.THORLABS_BSC101, limits=None)
+    panel = AxisPanel(AxisName.ROTATION, component)
+    qtbot.addWidget(panel)
+
+    # 355 and -5 are both enterable; the service wraps them to the same angle.
+    assert (panel.target.minimum(), panel.target.maximum()) == (-360.0, 360.0)
 
 
 def test_window_exposes_explicit_mosaic_controls(qtbot: QtBot) -> None:

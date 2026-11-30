@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
 )
 
 from acq_staging.configuration import ComponentConfig
-from acq_staging.models import AxisName, ComponentStatus, LimitsConfig
+from acq_staging.models import ANY_ANGLE_LIMITS, AxisName, ComponentStatus, LimitsConfig
 
 
 class AxisPanel(QGroupBox):
@@ -111,6 +111,9 @@ class AxisPanel(QGroupBox):
 
     def apply_limits(self, limits: LimitsConfig | None) -> None:
         """Apply simulation limits or remove application bounds for physical hardware."""
+        if self.axis is AxisName.ROTATION:
+            # Any angle within one turn either way is accepted and wrapped on use.
+            limits = ANY_ANGLE_LIMITS
         # Infinite Qt bounds avoid inventing a software travel range for physical axes.
         minimum = limits.minimum if limits is not None else float("-inf")
         maximum = limits.maximum if limits is not None else float("inf")

@@ -94,7 +94,8 @@ class SimulatedMotionAxis:
     def move_absolute(self, destination: float) -> None:
         # Mirror production prerequisites so simulation exercises the same safety flow.
         self._require_ready_for_motion()
-        if not self._limits.contains(destination):
+        # A simulated rotation stage turns continuously; its limits only seed home/editors.
+        if self.axis is not AxisName.ROTATION and not self._limits.contains(destination):
             raise MotionSafetyError(
                 f"{self.axis.value}: destination {destination} is outside software limits"
             )
@@ -102,7 +103,10 @@ class SimulatedMotionAxis:
         try:
             self._delay()
             with self._lock:
-                self._position = destination
+                # Like the HDR50 controller, a simulated rotation reports [0, 360).
+                self._position = (
+                    destination % 360.0 if self.axis is AxisName.ROTATION else destination
+                )
         finally:
             self._finish_operation()
 
