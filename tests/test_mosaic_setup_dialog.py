@@ -72,8 +72,8 @@ def test_setup_freezes_profile_orientation_and_previews_top_left(qtbot: QtBot) -
     assert spec.tiling_one.orientation == orientation
     assert spec.tiling_one.controller_position(0, 0) == (0.0, 1.0)
     assert "first tile (0.0, 1.0)" in dialog.summaries[0].text()
-    # 3 stage columns x 2 stage rows show as 2 columns x 3 rows, as stitching sees them.
-    assert "2 columns x 3 rows = 6 tiles" in dialog.summaries[0].text()
+    # 3 stage columns x 2 stage rows show as 3 columns x 2 rows, as stitching sees them.
+    assert "3 columns x 2 rows = 6 tiles" in dialog.summaries[0].text()
 
 
 def test_resume_selector_uses_selected_tiling_tile_count(qtbot: QtBot) -> None:

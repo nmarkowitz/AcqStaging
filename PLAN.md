@@ -294,13 +294,15 @@ Hardware-marked tests are never run without an explicit user request.
 - [x] Fail closed on unknown positions and on a missing or invalid file.
 - [ ] Replace the placeholder envelope with measured laboratory values.
 
-### Phase 26 — Acquisition-frame progress display
+### Phase 26 — Viewer frame shared with stitching
 
-- [x] Draw the progress overview as stitching sees the data: tile 1 bottom-left,
-  up each column, then right (one drawn column per stage row). Display only;
-  planned motion order, resume numbering, and audit records are unchanged.
-- [x] Setup summaries report the same displayed columns x rows and label the
-  start position "first tile".
+- [x] One viewer frame (`MosaicTilingSpec.grid_columns/grid_rows/grid_index`),
+  matching linc-convert/opticstream: tile 1 bottom-left, up each column, then
+  right; x = column/horizontal (`grid_size_x`), y = row/vertical (`grid_size_y`).
+- [x] Progress overview, setup summaries ("first tile"), planned `MosaicTile`
+  indices, `TILE_START` `x_index`/`y_index`, and `MOSAIC_SETTINGS`
+  `logical_tiles_horizontal/vertical` use it. Motion order and resume numbering
+  are unchanged.
 
 ## Current session
 

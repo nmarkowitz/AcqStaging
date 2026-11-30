@@ -538,13 +538,14 @@ tiling's normalized XY endpoints, including when resuming at Tiling 2. No center
 move is added when rotation stays unchanged or when entering Tiling 1. The successful
 run ends at the last enabled tiling's last tile rather than returning home.
 
-The progress view and the setup summaries draw each tiling in the acquisition
-frame that stitching uses (linc-convert/opticstream, `snake-by-columns`,
-`up-right`), not the stage's physical layout: tile 1 is bottom-left and tiles
-run up each column, then one column to the right. Each stage row becomes one
-drawn column, so a tiling of N stage columns by M stage rows shows as M columns
-by N rows. Use those displayed counts for opticstream's `grid_size_x` (columns)
-and `grid_size_y` (rows). Stage motion order is unchanged.
+The progress view, setup summaries, and mosaic log all use one viewer frame,
+the same one stitching uses (linc-convert/opticstream, `snake-by-columns`,
+`up-right`): tile 1 is bottom-left and tiles run up each column, then one
+column to the right. x is the column and horizontal, y the row and vertical.
+The displayed columns x rows are opticstream's `grid_size_x` x `grid_size_y`.
+Each logical row of stage travel is one viewer column, so a tiling of N stage
+columns by M stage rows shows as M columns by N rows. Only the frame changed;
+stage motion order and the X/Y controller fields are unchanged.
 
 The legacy tilt-mosaic, vibratome, dual-Z, cut, notification, and acquisition
 parameters are intentionally excluded. Only acquisition coordination signals are in scope.
@@ -916,6 +917,11 @@ and carry explicit `absolute_*` field names; no coordinate is relative to the
 mosaic's starting position. `FULL_RUN_START` is not emitted because the settings
 preamble already defines the run. Later events include full-run completion or
 failure, per-tiling start/failure/completion, tile indices and absolute XY/Z/rotation targets,
+including `x_index` (0-based column from the left) and `y_index` (0-based row from the
+top) in the viewer frame above; tile 1 has `y_index` = rows - 1. In `MOSAIC_SETTINGS`,
+`logical_tiles_horizontal`/`logical_tiles_vertical` are the viewer columns/rows
+(`grid_size_x`/`grid_size_y`), with `grid_type` and `grid_order`; `tiles_x`/`tiles_y`
+remain the counts along controller X and Y,
 transition and acquisition movements, absolute observed completion positions,
 settling and dwell boundaries, acquisition Ready/Done transitions, timeout
 failures, and tile completion.

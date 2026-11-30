@@ -328,7 +328,7 @@ class MosaicSetupDialog(QDialog):
             )
             self.summaries[index].setText(
                 # Columns/rows as stitching sees them: one column per stage row.
-                f"{tiling.tiles_vertical} columns x {tiling.tiles_horizontal} rows = "
+                f"{tiling.tiles_horizontal} columns x {tiling.tiles_vertical} rows = "
                 f"{tiling.total_tiles} tiles; first tile "
                 f"{tiling.controller_position(0, 0)}; "
                 f"resolved stop {tiling.ending}{adjustment}"
