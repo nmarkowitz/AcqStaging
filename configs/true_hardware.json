@@ -111,7 +111,7 @@
     "step_y_mm": 2.8,
     "settling_time_s": 0.5,
     "dwell_time_s": 0.0,
-    "operation_timeout_s": 3600.0,
+    "operation_timeout_s": 15000.0,
     "orientation": {
       "right_axis": "x",
       "right_sign": 1,
