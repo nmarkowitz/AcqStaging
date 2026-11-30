@@ -474,6 +474,13 @@ checked, not just its end: a Y move that crosses y2, or a rotation that passes
 a lower table row, is refused even if both ends are safe. The checks run in
 `MotionService`, so the GUI, diagnostics, and scripts all get them:
 
+- Only one component moves at a time. Home, Home All, jogs, absolute and
+  relative moves, the motion test, presets, and mosaics each hold one
+  process-wide motion lock for their whole duration, and start only when every
+  connected component reports that it is not moving (and its state can be read).
+  A command requested meanwhile is refused, not queued; Stop is always allowed.
+  A running mosaic, including while paused, refuses jogs until it ends.
+
 - Each jog, absolute move, preset step, and mosaic step is checked just
   before it is commanded.
 - **Prepare for Imaging/Slicing** checks its whole ordered path before the

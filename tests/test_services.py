@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import replace
 from threading import Event, Thread
 
@@ -559,3 +560,152 @@ def test_pause_and_continue_require_an_active_mosaic() -> None:
         service.pause_mosaic()
     with pytest.raises(MotionSafetyError, match="no mosaic sequence"):
         service.continue_mosaic()
+
+
+def _block_axis_moves(service: MotionService, axis: AxisName) -> tuple[Event, Event]:
+    """Make the next moves of one simulated axis wait until released."""
+    adapter = service.axes[axis]
+    original = adapter.move_absolute
+    started, release = Event(), Event()
+
+    def blocking_move(destination: float) -> None:
+        started.set()
+        assert release.wait(5.0)
+        original(destination)
+
+    adapter.move_absolute = blocking_move  # type: ignore[method-assign]
+    return started, release
+
+
+@pytest.mark.parametrize(
+    "second_command",
+    [
+        lambda service: service.move_absolute(AxisName.Y, 2.0),
+        lambda service: service.move_relative(AxisName.Z, 1.0),
+        lambda service: service.home(AxisName.ROTATION),
+        lambda service: service.home_all(),
+        lambda service: service.motion_test(AxisName.Y),
+        lambda service: service.move_to_preset(((AxisName.Y, 2.0),)),
+        lambda service: service.run_mosaic_sequence(make_sequence()),
+    ],
+)
+def test_no_second_component_moves_while_one_is_moving(
+    second_command: Callable[[MotionService], object],
+) -> None:
+    service = ready_service()
+    started, release = _block_axis_moves(service, AxisName.X)
+    errors: list[BaseException] = []
+
+    def first_move() -> None:
+        try:
+            service.move_absolute(AxisName.X, 3.0)
+        except BaseException as exc:  # pragma: no cover - surfaced by the assertion below
+            errors.append(exc)
+
+    worker = Thread(target=first_move)
+    worker.start()
+    try:
+        assert started.wait(5.0)
+        before = service.refresh_pose().as_vector()
+        # Any command from another thread is refused before it commands motion.
+        with pytest.raises(MotionSafetyError, match="only one component may move at a time"):
+            second_command(service)
+        assert service.refresh_pose().as_vector() == before
+    finally:
+        release.set()
+        worker.join(5.0)
+    assert not errors
+    # Once the first move finishes, the next command runs normally.
+    service.move_absolute(AxisName.Y, 2.0)
+    assert service.pose.as_vector()[:2] == (3.0, 2.0)
+
+
+def test_no_motion_starts_while_a_component_reports_moving() -> None:
+    service = ready_service()
+    wrapper = service.axes[AxisName.ROTATION]
+    assert isinstance(wrapper, WrappedRotationAxis)
+    rotation = wrapper.inner
+    assert isinstance(rotation, SimulatedMotionAxis)
+    # Motion started outside this command (e.g. still decelerating after a stop) blocks all.
+    rotation._busy = True
+    try:
+        with pytest.raises(MotionSafetyError, match="rotation is still moving"):
+            service.move_absolute(AxisName.X, 1.0)
+    finally:
+        rotation._busy = False
+    service.move_absolute(AxisName.X, 1.0)
+
+
+def test_mosaic_holds_motion_for_its_whole_run() -> None:
+    config = replace(
+        default_simulation_config(),
+        mosaic=MosaicConfig(1.0, 1.0, 0.0, 0.0, 30.0),
+    )
+    service = ready_service(config)
+    started, release = _block_axis_moves(service, AxisName.X)
+    worker = Thread(target=lambda: service.run_mosaic_sequence(make_sequence()))
+    worker.start()
+    try:
+        assert started.wait(5.0)
+        # A jog during the mosaic is refused even between the mosaic's own steps.
+        with pytest.raises(MotionSafetyError, match="only one component may move at a time"):
+            service.move_absolute(AxisName.Z, 1.0)
+    finally:
+        release.set()
+        worker.join(10.0)
+    assert not worker.is_alive()
+
+
+def _record_safety_checks(service: MotionService) -> list[str]:
+    """Record the label of every safety-zone check the service runs."""
+    labels: list[str] = []
+    original = service._require_safe
+
+    def record(
+        moves: object, label: str = "move", start: dict[AxisName, float] | None = None
+    ) -> None:
+        labels.append(label)
+        original(moves, label, start)  # type: ignore[arg-type]
+
+    service._require_safe = record  # type: ignore[method-assign]
+    return labels
+
+
+def _fast_mosaic_service() -> MotionService:
+    return ready_service(
+        replace(default_simulation_config(), mosaic=MosaicConfig(1.0, 1.0, 0.0, 0.0, 30.0))
+    )
+
+
+def test_mosaic_checks_its_whole_path_once_and_not_at_each_position() -> None:
+    service = _fast_mosaic_service()
+    labels = _record_safety_checks(service)
+    service.run_mosaic_sequence(make_sequence())
+    assert labels == ["mosaic step"]
+
+
+def test_mosaic_move_outside_the_checked_plan_is_checked_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _fast_mosaic_service()
+    planned_moves = service._planned_sequence_moves
+
+    def plan_missing_first_move(
+        *args: object, **kwargs: object
+    ) -> list[tuple[AxisName, float]]:
+        return planned_moves(*args, **kwargs)[1:]  # type: ignore[arg-type]
+
+    monkeypatch.setattr(service, "_planned_sequence_moves", plan_missing_first_move)
+    labels = _record_safety_checks(service)
+    events: list[str] = []
+    service.run_mosaic_sequence(make_sequence(), on_event=lambda name, _d: events.append(name))
+    commanded = events.count("MOVEMENT_START")
+    # The first move differs from the checked plan, so every commanded move is checked live.
+    assert commanded > 0
+    assert labels == ["mosaic step"] + [label for label in labels[1:] if label.endswith("move")]
+    assert len(labels) == 1 + commanded
+
+
+IMAGING_MOVES = (
+    (AxisName.X, 7.0), (AxisName.Y, 8.0), (AxisName.ROTATION, 0.0), (AxisName.Z, 3.0),
+)

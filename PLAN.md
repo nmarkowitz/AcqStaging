@@ -292,6 +292,9 @@ Hardware-marked tests are never run without an explicit user request.
 - [x] Check whole single-axis paths before every `move_absolute`, motion test,
   preset path, mosaic plan replay, Home, and Home All.
 - [x] Fail closed on unknown positions and on a missing or invalid file.
+- [x] Only one component moves at a time: every motion command holds one
+  process-wide re-entrant lock for its duration and refuses to start while any
+  connected component reports motion or cannot be read.
 - [ ] Replace the placeholder envelope with measured laboratory values.
 
 ### Phase 27 — One-turn rotation angles

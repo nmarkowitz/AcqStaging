@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Concatenate, Protocol
 
 from acq_staging.adapters.base import MotionAxis
 from acq_staging.adapters.digital import DigitalIODevice
@@ -62,8 +63,41 @@ SLICING_LOCKOUT_MESSAGE = (
 )
 
 
+ONE_COMPONENT_MESSAGE = "only one component may move at a time"
+# One lock for the whole process, shared by every MotionService (a profile change builds a
+# new service): only one motion command, on one component, may run at any moment.
+# Re-entrant so a preset, Home All, or mosaic can issue its own sequential steps.
+_MOTION_LOCK = threading.RLock()
+
+
+def _exclusive_motion[**P, R](
+    method: Callable[Concatenate[MotionService, P], R],
+) -> Callable[Concatenate[MotionService, P], R]:
+    """Run a motion command only while no other command runs and no component moves."""
+
+    @functools.wraps(method)
+    def wrapper(self: MotionService, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        # Refuse rather than queue, so a second command never starts after a delay.
+        if not _MOTION_LOCK.acquire(blocking=False):
+            raise MotionSafetyError(
+                f"another motion command is running; {ONE_COMPONENT_MESSAGE}"
+            )
+        try:
+            self._require_all_components_idle()
+            return method(self, *args, **kwargs)
+        finally:
+            _MOTION_LOCK.release()
+
+    return wrapper
+
+
 class MotionService:
-    """Coordinate controller-home motion and preflighted mosaic sequences."""
+    """Coordinate controller-home motion and preflighted mosaic sequences.
+
+    Every command that can move hardware (home, Home All, absolute/relative moves, motion
+    test, presets, mosaics) holds one process-wide lock for its whole duration and starts
+    only when every connected component reports that it is not moving.
+    """
 
     def __init__(
         self,
@@ -83,6 +117,10 @@ class MotionService:
         self._mosaic_pause = threading.Event()
         self._mosaic_lock = threading.Lock()
         self._mosaic_deadline: float | None = None
+        # The running mosaic's safety-checked move list and the index of its next move;
+        # None outside a mosaic or once the run diverges from it.
+        self._preflighted_moves: list[tuple[AxisName, float]] | None = None
+        self._preflighted_next = 0
         # Set when Prepare for Slicing begins moving; only a completed imaging preset clears it.
         # While set, every motion command is refused except the running preset's own steps.
         self._slicing_lockout = False
@@ -145,6 +183,7 @@ class MotionService:
             if axis in self.axes:
                 self.disconnect(axis)
 
+    @_exclusive_motion
     def home(self, axis: AxisName) -> None:
         self._require_motion_allowed(f"homing {axis.value}")
         # Homing travels in a straight line to the configured home position; check that path.
@@ -154,6 +193,7 @@ class MotionService:
         self._axis(axis).home()
         self.refresh_position(axis)
 
+    @_exclusive_motion
     def home_all(
         self,
         on_progress: Callable[[AxisName], None] | None = None,
@@ -184,6 +224,7 @@ class MotionService:
             completed.append(axis)
         return completed
 
+    @_exclusive_motion
     def move_absolute(self, axis: AxisName, destination: float) -> None:
         """Move one homed axis to a controller-home destination."""
         # Jogs, absolute moves, preset steps and mosaic steps all pass through here.
@@ -201,6 +242,7 @@ class MotionService:
         adapter.move_absolute(destination)
         self.refresh_position(axis)
 
+    @_exclusive_motion
     def move_relative(self, axis: AxisName, displacement: float) -> None:
         current = self._axis(axis).get_position()
         # A rotation jog turns exactly as requested, so it must not cross +/-180 deg.
@@ -241,6 +283,7 @@ class MotionService:
             "Connection, identity, status, and position read",
         )
 
+    @_exclusive_motion
     def motion_test(self, axis: AxisName) -> tuple[float, float]:
         """Perform a configured small move and return to the observed start."""
         self._require_motion_allowed(f"{axis.value} motion test")
@@ -289,6 +332,7 @@ class MotionService:
             raise AdapterError(f"{axis.value}: failed to return to test start")
         return start, target
 
+    @_exclusive_motion
     def move_to_preset(
         self,
         moves: Sequence[tuple[AxisName, float]],
@@ -439,6 +483,15 @@ class MotionService:
         ``ready_moves`` are ordered absolute moves to the ready-for-imaging pose that run
         before each tiling starts.
         """
+        planned, _moves = self._preflight_mosaic_sequence(spec, ready_moves)
+        return planned
+
+    def _preflight_mosaic_sequence(
+        self,
+        spec: MosaicSequenceSpec,
+        ready_moves: Sequence[tuple[AxisName, float]] = (),
+    ) -> tuple[tuple[list[MosaicTile], ...], list[tuple[AxisName, float]]]:
+        """Return the planned tiles and the ordered moves that passed the safety check."""
         # A full run never bypasses connection or homing for any participating axis.
         disconnected, unhomed = self.mosaic_readiness()
         if disconnected:
@@ -486,10 +539,9 @@ class MotionService:
                 raise MotionSafetyError(
                     f"ready-for-imaging {axis.value}={destination} is outside simulation limits"
                 )
-        self._require_safe(
-            self._planned_sequence_moves(spec, planned, ready_moves), "mosaic step"
-        )
-        return planned
+        moves = self._planned_sequence_moves(spec, planned, ready_moves)
+        self._require_safe(moves, "mosaic step")
+        return planned, moves
 
     def _planned_sequence_moves(
         self,
@@ -526,6 +578,7 @@ class MotionService:
                 moves.append((AxisName.X, tile.x_mm))
         return moves
 
+    @_exclusive_motion
     def run_mosaic_sequence(
         self,
         spec: MosaicSequenceSpec,
@@ -548,7 +601,10 @@ class MotionService:
         handshake_started = False
         active_tiling: int | None = None
         try:
-            planned = self.plan_mosaic_sequence(spec, ready_moves)
+            planned, moves = self._preflight_mosaic_sequence(spec, ready_moves)
+            # The whole path is checked above, so its moves skip the per-move check.
+            self._preflighted_moves = moves
+            self._preflighted_next = 0
             handshake = self.acquisition_handshake
             if handshake is not None and handshake.enabled:
                 # DAQ ownership is acquired once and retained across all enabled tilings.
@@ -613,6 +669,7 @@ class MotionService:
             if handshake_started and self.acquisition_handshake is not None:
                 self.acquisition_handshake.finish()
             self._mosaic_deadline = None
+            self._preflighted_moves = None
             self._mosaic_pause.clear()
             self._mosaic_lock.release()
 
@@ -816,6 +873,7 @@ class MotionService:
     ) -> None:
         """Move one required axis and synchronously audit start and observed completion."""
         self._require_mosaic_running()
+        preflighted = self._take_preflighted_move(axis, destination)
         status = self._axis(axis).status()
         if not status.connected or not status.homed:
             raise MotionSafetyError(f"{axis.value}: disconnected or unhomed during mosaic")
@@ -842,7 +900,10 @@ class MotionService:
                     "absolute_destination": destination,
                 },
             )
-        self.move_absolute(axis, destination)
+        if preflighted:
+            self._move_preflighted(axis, destination)
+        else:
+            self.move_absolute(axis, destination)
         observed = self.refresh_position(axis)
         if on_event is not None:
             on_event(
@@ -853,6 +914,37 @@ class MotionService:
                     "absolute_observed": observed,
                 },
             )
+
+    def _take_preflighted_move(self, axis: AxisName, destination: float) -> bool:
+        """Consume the next preflighted move; True when this move is that move.
+
+        A move that differs from the checked plan ends the shortcut, so it and every
+        later move of the run pass the full live safety check instead.
+        """
+        moves = self._preflighted_moves
+        if moves is None:
+            return False
+        index = self._preflighted_next
+        if index < len(moves):
+            planned_axis, planned_destination = moves[index]
+            if planned_axis is axis and (
+                self._position_error(axis, planned_destination, destination) <= 1e-9
+            ):
+                self._preflighted_next = index + 1
+                return True
+        self._preflighted_moves = None
+        return False
+
+    def _move_preflighted(self, axis: AxisName, destination: float) -> None:
+        """Command a mosaic move whose path already passed the safety and limit checks.
+
+        The run holds the motion lock and commands one axis at a time, so the per-move
+        idle check and safety-zone check of ``move_absolute`` are skipped.
+        """
+        self._require_motion_allowed(f"{axis.value} move")
+        if axis is AxisName.ROTATION:
+            destination = wrap_deg(destination)
+        self._axis(axis).move_absolute(destination)
 
     def mosaic_audit_settings(
         self,
@@ -997,6 +1089,23 @@ class MotionService:
             return self.axes[axis]
         except KeyError as exc:
             raise AdapterError(f"{axis.value}: no adapter configured") from exc
+
+    def _require_all_components_idle(self) -> None:
+        """Refuse motion while any connected component is moving or its state is unknown."""
+        for axis in HOME_ORDER:
+            adapter = self.axes.get(axis)
+            if adapter is None:
+                continue
+            status = adapter.status()
+            if not status.connected:
+                continue
+            # Adapters report no position when the controller could not be read.
+            if status.position is None:
+                raise MotionSafetyError(
+                    f"{axis.value}: motion state could not be read; {ONE_COMPONENT_MESSAGE}"
+                )
+            if status.busy:
+                raise MotionSafetyError(f"{axis.value} is still moving; {ONE_COMPONENT_MESSAGE}")
 
     @staticmethod
     def _position_error(axis: AxisName, actual: float, expected: float) -> float:
