@@ -474,7 +474,10 @@ class MainWindow(QMainWindow):
             return
         # Each tiling starts from the ready-for-imaging pose, visited in reversed order.
         try:
-            ready_moves = load_stage_presets(self.stage_presets_path).mosaic_ready_moves()
+            presets = load_stage_presets(self.stage_presets_path)
+            ready_moves = presets.mosaic_ready_moves()
+            # After tiling 2 the head returns through Prepare for Imaging from safe Z.
+            imaging_moves = presets.moves(StagePreset.IMAGING)
         except Exception as exc:
             self._show_error(f"Unable to load stage presets for the mosaic: {exc}")
             return
@@ -493,11 +496,20 @@ class MainWindow(QMainWindow):
             f"Tiling 1: XY {first.beginning} to {first.ending}, Z={first.z_mm}, "
             "rotation=0°."
         )
+        finish_text = ""
         if run_spec.run_tiling_two:
             second = run_spec.tiling_two
             tiling_text += (
                 f" Tiling 2: XY {second.beginning} to {second.ending}, "
                 f"Z={second.z_mm}, rotation={second.rotation_deg}°."
+            )
+            imaging_text = ", ".join(
+                f"{axis.value.upper()}={destination:g}"
+                for axis, destination in imaging_moves
+            )
+            finish_text = (
+                f" After tiling 2, Z moves to safe Z={run_spec.safe_transition_z_mm} mm, "
+                f"then Prepare for Imaging runs: {imaging_text}."
             )
         run_kind = "two-tiling" if run_spec.run_tiling_two else "single-tiling"
         if self._confirm(
@@ -506,9 +518,9 @@ class MainWindow(QMainWindow):
             f"{run_spec.resume_tiling}, tile {run_spec.resume_tile}? "
             f"{tiling_text} Before each tiling the head moves to the ready-for-imaging "
             f"position in this order: {ready_text}. Any required rotation change uses safe "
-            f"Z={run_spec.safe_transition_z_mm} mm.{handshake_text}",
+            f"Z={run_spec.safe_transition_z_mm} mm.{finish_text}{handshake_text}",
         ):
-            self._run_mosaic(run_spec, ready_moves)
+            self._run_mosaic(run_spec, ready_moves, imaging_moves)
 
     def _get_mosaic_run_spec(self) -> MosaicSequenceSpec | None:
         """Show the mosaic editor and return its validated enabled sequence."""
@@ -544,6 +556,7 @@ class MainWindow(QMainWindow):
         self,
         run_spec: MosaicSequenceSpec,
         ready_moves: Sequence[tuple[AxisName, float]] = (),
+        imaging_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> None:
         worker: FunctionWorker
 
@@ -553,7 +566,7 @@ class MainWindow(QMainWindow):
             return
         try:
             # Constructor-level initialization guarantees settings occupy the first line.
-            settings = self.service.mosaic_audit_settings(run_spec, ready_moves)
+            settings = self.service.mosaic_audit_settings(run_spec, ready_moves, imaging_moves)
             logger = MosaicAuditLogger(initial_settings=settings)
         except Exception as exc:
             self._show_error(f"Unable to create mosaic log: {exc}")
@@ -578,6 +591,7 @@ class MainWindow(QMainWindow):
                 worker.signals.progress.emit,
                 logger.log,
                 ready_moves,
+                imaging_moves,
             )
 
         worker = FunctionWorker(execute)

@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from threading import Event, Thread
 
@@ -709,3 +709,72 @@ def test_mosaic_move_outside_the_checked_plan_is_checked_live(
 IMAGING_MOVES = (
     (AxisName.X, 7.0), (AxisName.Y, 8.0), (AxisName.ROTATION, 0.0), (AxisName.Z, 3.0),
 )
+
+
+def _return_to_imaging_moves(events: list[tuple[str, dict[str, object]]]) -> list[object]:
+    start = events.index(("RETURN_TO_IMAGING_START", {"tiling": 2}))
+    end = events.index(("RETURN_TO_IMAGING_COMPLETE", {"tiling": 2}))
+    return [
+        (details["stage"], details["axis"],
+         details.get("absolute_destination", details.get("absolute_position")))
+        for event, details in events[start:end]
+        if event in ("MOVEMENT_START", "POSITION_REUSED")
+    ]
+
+
+def test_after_tiling_two_z_reaches_safe_height_then_prepare_for_imaging_runs() -> None:
+    service = _fast_mosaic_service()
+    events: list[tuple[str, dict[str, object]]] = []
+    service.run_mosaic_sequence(
+        make_sequence(), None, lambda event, data: events.append((event, data)),
+        imaging_moves=IMAGING_MOVES,
+    )
+    # Z first reaches the mosaic's safe transition height, then the preset runs in order.
+    assert _return_to_imaging_moves(events) == [("safe_rotation_z", "z", 20.0)] + [
+        ("prepare_for_imaging", axis.value, value) for axis, value in IMAGING_MOVES
+    ]
+    names = [event for event, _details in events]
+    assert names.index("RETURN_TO_IMAGING_COMPLETE") < names.index("FULL_RUN_COMPLETE")
+    assert service.pose.as_vector() == (7.0, 8.0, 3.0, 0.0)
+
+
+def test_return_to_imaging_is_part_of_the_preflighted_path() -> None:
+    service = _fast_mosaic_service()
+    checked: list[list[tuple[AxisName, float]]] = []
+    original = service._require_safe
+
+    def record(
+        moves: Sequence[tuple[AxisName, float]], label: str = "move",
+        start: dict[AxisName, float] | None = None,
+    ) -> None:
+        checked.append(list(moves))
+        original(moves, label, start)
+
+    service._require_safe = record  # type: ignore[method-assign]
+    service.run_mosaic_sequence(make_sequence(), imaging_moves=IMAGING_MOVES)
+    # One whole-path check covers the return, so no move is re-checked live.
+    assert len(checked) == 1
+    assert checked[0][-5:] == [(AxisName.Z, 20.0), *IMAGING_MOVES]
+
+
+def test_unsafe_return_to_imaging_is_refused_before_any_motion() -> None:
+    service = _fast_mosaic_service()
+    before = service.pose.as_vector()
+    with pytest.raises(MotionSafetyError, match=r"prepare-for-imaging x=400\.0"):
+        service.run_mosaic_sequence(
+            make_sequence(), imaging_moves=((AxisName.X, 400.0), *IMAGING_MOVES[1:])
+        )
+    assert service.pose.as_vector() == before
+
+
+def test_single_tiling_run_does_not_return_to_imaging() -> None:
+    service = _fast_mosaic_service()
+    events: list[str] = []
+    service.run_mosaic_sequence(
+        make_sequence(run_tiling_two=False), on_event=lambda name, _d: events.append(name),
+        imaging_moves=IMAGING_MOVES,
+    )
+    assert "RETURN_TO_IMAGING_START" not in events
+    assert service.mosaic_audit_settings(
+        make_sequence(run_tiling_two=False), imaging_moves=IMAGING_MOVES
+    )["prepare_for_imaging_moves_after_tiling_two"] == []

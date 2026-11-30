@@ -477,19 +477,22 @@ class MotionService:
         self,
         spec: MosaicSequenceSpec,
         ready_moves: Sequence[tuple[AxisName, float]] = (),
+        imaging_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> tuple[list[MosaicTile], ...]:
         """Preflight every transition and tile before the first motion command.
 
         ``ready_moves`` are ordered absolute moves to the ready-for-imaging pose that run
-        before each tiling starts.
+        before each tiling starts. ``imaging_moves`` are the Prepare for Imaging preset
+        moves run after tiling 2, once Z is at the safe transition height.
         """
-        planned, _moves = self._preflight_mosaic_sequence(spec, ready_moves)
+        planned, _moves = self._preflight_mosaic_sequence(spec, ready_moves, imaging_moves)
         return planned
 
     def _preflight_mosaic_sequence(
         self,
         spec: MosaicSequenceSpec,
         ready_moves: Sequence[tuple[AxisName, float]] = (),
+        imaging_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> tuple[tuple[list[MosaicTile], ...], list[tuple[AxisName, float]]]:
         """Return the planned tiles and the ordered moves that passed the safety check."""
         # A full run never bypasses connection or homing for any participating axis.
@@ -539,7 +542,14 @@ class MotionService:
                 raise MotionSafetyError(
                     f"ready-for-imaging {axis.value}={destination} is outside simulation limits"
                 )
-        moves = self._planned_sequence_moves(spec, planned, ready_moves)
+        for axis, destination in imaging_moves:
+            limits = self.axis_limits(axis)
+            if limits is not None and not limits.contains(destination):
+                raise MotionSafetyError(
+                    f"prepare-for-imaging {axis.value}={destination} is outside "
+                    "simulation limits"
+                )
+        moves = self._planned_sequence_moves(spec, planned, ready_moves, imaging_moves)
         self._require_safe(moves, "mosaic step")
         return planned, moves
 
@@ -548,11 +558,13 @@ class MotionService:
         spec: MosaicSequenceSpec,
         planned: tuple[list[MosaicTile], ...],
         ready_moves: Sequence[tuple[AxisName, float]] = (),
+        imaging_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> list[tuple[AxisName, float]]:
         """Return the ordered moves run_mosaic_sequence will command, from the resume point.
 
-        Keep in step with ``_move_to_ready``, ``_transition_to_tiling`` and ``_run_tiling``;
-        if they diverge, the live check in ``move_absolute`` still refuses an unsafe step.
+        Keep in step with ``_move_to_ready``, ``_transition_to_tiling``, ``_run_tiling``
+        and ``_return_to_imaging``; if they diverge, the live check in ``move_absolute``
+        still refuses an unsafe step.
         """
         tolerance = self.config.components[AxisName.ROTATION].motion.position_tolerance
         rotation = self._known_pose()[AxisName.ROTATION]
@@ -576,6 +588,9 @@ class MotionService:
             for tile in planned[tiling_index][start_tile - 1 :]:
                 moves.append((AxisName.Y, tile.y_mm))
                 moves.append((AxisName.X, tile.x_mm))
+        if spec.run_tiling_two and imaging_moves:
+            moves.append((AxisName.Z, spec.safe_transition_z_mm))
+            moves.extend(imaging_moves)
         return moves
 
     @_exclusive_motion
@@ -585,11 +600,13 @@ class MotionService:
         on_progress: Callable[[MosaicProgress], None] | None = None,
         on_event: Callable[[str, dict[str, object]], None] | None = None,
         ready_moves: Sequence[tuple[AxisName, float]] = (),
+        imaging_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> tuple[list[MosaicTile], ...]:
         """Run enabled preflighted tilings sequentially under one timeout and handshake.
 
         Before each tiling the head first visits the ready-for-imaging pose through the
-        ordered ``ready_moves``.
+        ordered ``ready_moves``. After tiling 2 completes, Z moves to the safe transition
+        height and the Prepare for Imaging preset (``imaging_moves``) runs.
         """
         if self._slicing_lockout:
             raise MotionSafetyError(SLICING_LOCKOUT_MESSAGE)
@@ -601,7 +618,7 @@ class MotionService:
         handshake_started = False
         active_tiling: int | None = None
         try:
-            planned, moves = self._preflight_mosaic_sequence(spec, ready_moves)
+            planned, moves = self._preflight_mosaic_sequence(spec, ready_moves, imaging_moves)
             # The whole path is checked above, so its moves skip the per-move check.
             self._preflighted_moves = moves
             self._preflighted_next = 0
@@ -646,6 +663,8 @@ class MotionService:
                 if on_event is not None:
                     on_event("TILING_COMPLETE", {"tiling": tiling_number})
                 active_tiling = None
+            if spec.run_tiling_two:
+                self._return_to_imaging(spec.safe_transition_z_mm, imaging_moves, on_event)
             if on_event is not None:
                 on_event("FULL_RUN_COMPLETE", {"total_tiles": spec.total_tiles})
             return planned
@@ -714,6 +733,28 @@ class MotionService:
             )
         if on_event is not None:
             on_event("READY_POSITION_COMPLETE", {"tiling": tiling_number})
+
+    def _return_to_imaging(
+        self,
+        safe_z_mm: float,
+        imaging_moves: Sequence[tuple[AxisName, float]],
+        on_event: Callable[[str, dict[str, object]], None] | None,
+    ) -> None:
+        """After tiling 2, reach safe Z, then run the Prepare for Imaging preset moves."""
+        if not imaging_moves:
+            return
+        if on_event is not None:
+            on_event("RETURN_TO_IMAGING_START", {"tiling": 2})
+        # Tiling 2 ends tilted at its imaging Z; rotation is safe only from the safe height.
+        self._move_sequence_axis(
+            AxisName.Z, safe_z_mm, 2, None, "safe_rotation_z", on_event
+        )
+        for axis, destination in imaging_moves:
+            self._move_sequence_axis(
+                axis, destination, 2, None, "prepare_for_imaging", on_event
+            )
+        if on_event is not None:
+            on_event("RETURN_TO_IMAGING_COMPLETE", {"tiling": 2})
 
     def _transition_to_tiling(
         self,
@@ -950,6 +991,7 @@ class MotionService:
         self,
         spec: MosaicSequenceSpec,
         ready_moves: Sequence[tuple[AxisName, float]] = (),
+        imaging_moves: Sequence[tuple[AxisName, float]] = (),
     ) -> dict[str, object]:
         """Build the complete settings preamble for a mosaic audit log."""
         # Every per-run destination is an absolute controller-home coordinate.
@@ -1023,6 +1065,11 @@ class MotionService:
             "ready_for_imaging_moves": [
                 {"axis": axis.value, "absolute_destination": destination}
                 for axis, destination in ready_moves
+            ],
+            # Run after tiling 2, once Z is at the safe transition height.
+            "prepare_for_imaging_moves_after_tiling_two": [
+                {"axis": axis.value, "absolute_destination": destination}
+                for axis, destination in (imaging_moves if spec.run_tiling_two else ())
             ],
             "resume_tiling": spec.resume_tiling,
             "resume_tile": spec.resume_tile,

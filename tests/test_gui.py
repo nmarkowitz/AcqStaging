@@ -265,16 +265,21 @@ def test_full_mosaic_confirmation_passes_one_sequence(
     runs: list[object] = []
     monkeypatch.setattr(window, "_get_mosaic_run_spec", lambda: run_spec)
     monkeypatch.setattr(window, "_confirm", lambda _title, _text: True)
-    monkeypatch.setattr(window, "_run_mosaic", lambda spec, moves: runs.append((spec, moves)))
+    monkeypatch.setattr(
+        window, "_run_mosaic",
+        lambda spec, moves, imaging: runs.append((spec, moves, imaging)),
+    )
 
     window._confirm_mosaic(((), ()))
 
     # The ready-for-imaging pose is visited in reversed imaging order: Z, rotation, Y, X.
-    ready = load_stage_presets(window.stage_presets_path).positions[StagePreset.IMAGING]
+    # After tiling 2, Prepare for Imaging runs in its own order.
+    presets = load_stage_presets(window.stage_presets_path)
+    ready = presets.positions[StagePreset.IMAGING]
     assert runs == [
         (run_spec, tuple((axis, ready[axis]) for axis in (
             AxisName.Z, AxisName.ROTATION, AxisName.Y, AxisName.X
-        )))
+        )), presets.moves(StagePreset.IMAGING))
     ]
 
 
