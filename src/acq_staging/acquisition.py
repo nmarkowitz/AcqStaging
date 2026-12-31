@@ -29,6 +29,8 @@ class DaqTileHandshake:
         self.config = config
         self.digital_service = digital_service
         self._active = False
+        # Set once the final tile leaves the request LOW as the session-end signal.
+        self._session_ended = False
         self._lock = threading.RLock()
 
     @property
@@ -51,6 +53,7 @@ class DaqTileHandshake:
                 initialize_output=True,
             )
             self._active = True
+            self._session_ended = False
 
     def acquire_tile(
         self,
@@ -58,8 +61,15 @@ class DaqTileHandshake:
         stop_event: threading.Event,
         mosaic_deadline: float | None,
         on_event: EventCallback | None,
+        *,
+        final: bool = False,
     ) -> None:
-        """Request one image and require both acquisition response transitions."""
+        """Request one image and require both acquisition response transitions.
+
+        With ``final`` the request stays LOW after completion instead of returning HIGH.
+        OCTAcquisition re-arms only after it sees HIGH, so a held LOW ends its recording
+        session without OCTAcquisition ever knowing how many tiles the mosaic has.
+        """
         with self._lock:
             if not self._active:
                 raise MotionSafetyError("the acquisition handshake is not active")
@@ -102,6 +112,18 @@ class DaqTileHandshake:
                     {"tile": tile_number, "line": self.config.complete_input_line},
                 )
 
+            if final:
+                # Never restoring HIGH is the end-of-session signal; finish() keeps it LOW.
+                with self._lock:
+                    self._session_ended = True
+                if on_event is not None:
+                    on_event(
+                        "ACQUISITION_SESSION_END_LOW",
+                        {"tile": tile_number, "line": self.config.ready_output_line},
+                    )
+                    on_event("ACQUISITION_WAIT_COMPLETE", {"tile": tile_number})
+                return
+
             # Restoring output HIGH resets the movement side only after completion.
             self.digital_service.write_output_line(self.config.ready_output_line, True)
             if on_event is not None:
@@ -129,7 +151,8 @@ class DaqTileHandshake:
     def abort(self) -> None:
         """Best-effort return of the movement request output to idle HIGH."""
         with self._lock:
-            if not self._active:
+            # After the session-end LOW, HIGH would re-arm OCT, so a late abort leaves it.
+            if not self._active or self._session_ended:
                 return
             self.digital_service.write_output_line(
                 self.config.ready_output_line,
@@ -143,6 +166,9 @@ class DaqTileHandshake:
             if not self._active:
                 return
             try:
+                # A completed mosaic deliberately leaves the request LOW for OCTAcquisition.
+                if self._session_ended:
+                    return
                 output = self.digital_service.status(DigitalDirection.OUTPUT)
                 if output.states.get(self.config.ready_output_line) is not True:
                     self.digital_service.write_output_line(
@@ -153,6 +179,7 @@ class DaqTileHandshake:
             finally:
                 self.digital_service.end_handshake()
                 self._active = False
+                self._session_ended = False
 
     def _require_cycle_idle(self) -> None:
         # Refresh the response and inspect the request before every tile.

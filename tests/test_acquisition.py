@@ -73,7 +73,7 @@ def make_enabled_movement_services() -> tuple[
     return motion, digital, input_device
 
 
-def test_mosaic_requires_low_high_low_exchange_and_resets_output_high() -> None:
+def test_mosaic_requires_low_high_low_exchange_and_ends_with_request_low() -> None:
     motion, digital, input_device = make_enabled_movement_services()
     events: list[str] = []
 
@@ -108,7 +108,7 @@ def test_mosaic_requires_low_high_low_exchange_and_resets_output_high() -> None:
                 partial(
                     event_count_is,
                     events,
-                    "ACQUISITION_RESET_HIGH",
+                    "ACQUISITION_WAIT_COMPLETE",
                     expected_count,
                 )
             )
@@ -124,7 +124,8 @@ def test_mosaic_requires_low_high_low_exchange_and_resets_output_high() -> None:
     peer.join(timeout=1.0)
 
     assert not peer.is_alive()
-    assert digital.status(DigitalDirection.OUTPUT).states[0] is True
+    # The completed run leaves the request LOW so OCT ends its session without re-arming.
+    assert digital.status(DigitalDirection.OUTPUT).states[0] is False
     assert [item.phase for item in progress] == [
         MosaicTilePhase.CURRENT,
         MosaicTilePhase.ACQUIRING,
@@ -146,6 +147,7 @@ def test_mosaic_requires_low_high_low_exchange_and_resets_output_high() -> None:
             "ACQUISITION_STARTED_HIGH",
             "ACQUISITION_COMPLETE_LOW",
             "ACQUISITION_RESET_HIGH",
+            "ACQUISITION_SESSION_END_LOW",
         }
     ]
     assert signal_events == [
@@ -153,7 +155,11 @@ def test_mosaic_requires_low_high_low_exchange_and_resets_output_high() -> None:
         "ACQUISITION_STARTED_HIGH",
         "ACQUISITION_COMPLETE_LOW",
         "ACQUISITION_RESET_HIGH",
-    ] * 2
+        "ACQUISITION_REQUEST_LOW",
+        "ACQUISITION_STARTED_HIGH",
+        "ACQUISITION_COMPLETE_LOW",
+        "ACQUISITION_SESSION_END_LOW",
+    ]
 
     # The first reset must finish before the next tile can begin or request another image.
     tile_start_indices = [
@@ -352,3 +358,61 @@ def test_dummy_acquisition_can_be_completed_manually() -> None:
     listener.join(timeout=1.0)
 
     assert not listener.is_alive()
+
+
+def run_one_handshake_tile(
+    final: bool, *, abort_after: bool = False
+) -> tuple[DigitalIOService, list[str]]:
+    """Complete one tile through DaqTileHandshake with a simulated OCT peer, then finish."""
+    motion, digital, input_device = make_enabled_movement_services()
+    handshake = motion.acquisition_handshake
+    assert handshake is not None
+    events: list[str] = []
+
+    # The simulated OCT peer raises its response on request, then lowers it at completion.
+    def respond() -> None:
+        wait_until(partial(event_count_is, events, "ACQUISITION_REQUEST_LOW", 1))
+        input_device.set_simulated_inputs(
+            {line: line == 0 for line in input_device.config.selected_lines}
+        )
+        wait_until(partial(event_count_is, events, "ACQUISITION_STARTED_HIGH", 1))
+        input_device.set_simulated_inputs(
+            {line: False for line in input_device.config.selected_lines}
+        )
+
+    peer = threading.Thread(target=respond)
+    peer.start()
+    handshake.begin()
+    handshake.acquire_tile(
+        1, threading.Event(), None, lambda event, _details: events.append(event), final=final
+    )
+    if abort_after:
+        handshake.abort()
+    handshake.finish()
+    peer.join(timeout=1.0)
+    assert not peer.is_alive()
+    return digital, events
+
+
+def test_final_tile_holds_request_low_to_end_the_acquisition_session() -> None:
+    digital, events = run_one_handshake_tile(final=True)
+
+    # LOW held after completion tells OCT the session is over; it must survive finish().
+    assert digital.status(DigitalDirection.OUTPUT).states[0] is False
+    assert "ACQUISITION_RESET_HIGH" not in events
+    assert "ACQUISITION_SESSION_END_LOW" in events
+
+
+def test_non_final_tile_restores_request_high_for_the_next_tile() -> None:
+    digital, events = run_one_handshake_tile(final=False)
+
+    assert digital.status(DigitalDirection.OUTPUT).states[0] is True
+    assert "ACQUISITION_RESET_HIGH" in events
+    assert "ACQUISITION_SESSION_END_LOW" not in events
+
+
+def test_abort_after_final_tile_keeps_session_end_low() -> None:
+    # A late Stop must not raise the request HIGH, which would re-arm OCT for another tile.
+    digital, _events = run_one_handshake_tile(final=True, abort_after=True)
+
+    assert digital.status(DigitalDirection.OUTPUT).states[0] is False

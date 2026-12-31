@@ -295,6 +295,11 @@ response:
 4. Movement continues holding Digital Out LOW and requires Digital In to
    transition HIGH to LOW, meaning the first OCT image completed.
 5. Only after that falling edge does movement restore Digital Out HIGH.
+6. After the **last tile of a completed mosaic**, movement does not restore
+   Digital Out HIGH: it leaves the request LOW. OCTAcquisition reads a request
+   still LOW 30 s after a tile as the end of its recording session, so it stops
+   without re-arming and without knowing the tile count. A cancelled or failed
+   mosaic restores HIGH as before, leaving OCT armed until Stop is pressed there.
 
 Because the input must first be observed HIGH, its initial idle LOW level can
 never be interpreted as image completion.

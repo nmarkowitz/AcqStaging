@@ -47,6 +47,8 @@ class TileAcquisitionHandshake(Protocol):
         stop_event: threading.Event,
         mosaic_deadline: float | None,
         on_event: Callable[[str, dict[str, object]], None] | None,
+        *,
+        final: bool = False,
     ) -> None: ...
 
     def abort(self) -> None: ...
@@ -742,8 +744,10 @@ class MotionService:
                     on_progress, tiling_number, number, len(tiles), overall_number,
                     overall_total, tile, MosaicTilePhase.ACQUIRING,
                 )
+                # The run's last tile holds the request LOW so OCT ends its session.
                 handshake.acquire_tile(
-                    overall_number, self._mosaic_stop, self._mosaic_deadline, on_event
+                    overall_number, self._mosaic_stop, self._mosaic_deadline, on_event,
+                    final=overall_number == overall_total,
                 )
             else:
                 if on_event is not None:
